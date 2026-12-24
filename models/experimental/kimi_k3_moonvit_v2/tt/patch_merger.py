@@ -12,16 +12,14 @@ on each device to one row per window of its t merged tokens side by side, then t
 slices: no collective, and the output is in the reference's token order.
 
 The reshape runs on row-major rows: the input is untilized into L1, reshaped there, and tilized
-back, which gives the same output as a reshape of the tiled tensor and was faster on one chip at the
-production shape.
+back, which gives the same output as a reshape of the tiled tensor.
 
 The mean adds the t slices in fp32 and scales by 1/t into bf16, as the reference's bf16 `mean`
 accumulates in fp32 and rounds once. The fp32 slices and sums sit in L1. t is a Python int, part of the
 op sequence: each t runs its own programs, so a trace serves one t.
 
-Each device's share of `max_patches` must be a whole number of 32-row tiles of merged rows for t
-(`resolve_parallel` checks t = 1, `forward` checks t; `model_config.RING_ROW_MULTIPLE` holds every t
-of a chunk).
+Each device's share of a bucket must be a whole number of 32-row tiles of merged rows for every t the
+bucket serves (`model_config.bucket_length_multiple`; `resolve_parallel` checks the buckets, `forward` its input).
 """
 
 from __future__ import annotations

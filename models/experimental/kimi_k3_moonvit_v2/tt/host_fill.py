@@ -8,7 +8,7 @@
 (`tests/test_host_prep.py` compares them bit for bit) for `DeviceInput.write_rows` / `fill_rows`, which pad them in
 place. What makes them fast:
 
-  * Only the image's `h*w` rows are built: the padding to `max_patches` rows is already zero in the staging buffers.
+  * Only the image's `h*w` rows are built: the padding to the bucket's rows is already zero in the staging buffers.
   * Patches go from uint8 pixels to normalized, window-ordered bf16 rows through a 256-entry table of the
     normalized values (`normalized_patches_into`), with no float copy of the image.
   * The 64x64 position table is interpolated as a batch of channel chunks (`PosEmbedTable`): torch runs the

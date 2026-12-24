@@ -20,7 +20,7 @@ imports the reference or `transformers`.
     rows on each device, and averages the frames there, with no collective. Attention is non-causal and
     every other op works on each row alone, so the order changes nothing else as long as patches,
     position embeddings and RoPE tables share it.
-  * `pad_rows`: padding to the fixed device sequence length.
+  * `pad_rows`: padding to the device sequence length, the padded length of the grid's bucket.
   * `rope_tables`: `rope_cos_sin` repeated per frame, in window order and padded, as the device tables
     hold it.
 
@@ -138,11 +138,13 @@ def pad_rows(x: torch.Tensor, rows: int) -> torch.Tensor:
     return F.pad(x, (0, 0) * (x.ndim - 1) + (0, rows - x.shape[0]))
 
 
-def rope_tables(config: MoonViTConfig, h: int, w: int, t: int = 1) -> tuple[torch.Tensor, torch.Tensor]:
-    """(max_patches, head_dim) cos and sin for the device: `rope_cos_sin` repeated for each of t frames (the
+def rope_tables(
+    config: MoonViTConfig, h: int, w: int, padded_length: int, t: int = 1
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """(padded_length, head_dim) cos and sin for the device: `rope_cos_sin` repeated for each of t frames (the
     reference's RoPE has no time axis), in window order, zero-padded."""
     return tuple(
-        pad_rows(to_window_order(table.repeat(t, 1), h, w, config.merge_kernel_size, t), config.max_patches)
+        pad_rows(to_window_order(table.repeat(t, 1), h, w, config.merge_kernel_size, t), padded_length)
         for table in rope_cos_sin(config, h, w)
     )
 
@@ -159,27 +161,30 @@ def check_pixel_values(
 
 
 def prepare_host_inputs(
-    config: MoonViTConfig, pos_emb_weight: torch.Tensor, pixel_values: torch.Tensor, grid_thws: torch.Tensor
+    config: MoonViTConfig,
+    pos_emb_weight: torch.Tensor,
+    pixel_values: torch.Tensor,
+    grid_thws: torch.Tensor,
+    padded_length: int,
 ) -> dict:
     """Everything the device needs for one image or one video chunk, in window order and padded to
-    `config.max_patches` rows.
+    `padded_length` rows, the length of the bucket it runs in.
 
     `pixel_values` and `grid_thws` are the processor's output (`image_prep.image_to_patches` for an
     image; a chunk's t frames one after another), which already holds the first layer of padding: black
     pixels (-1.0 after normalization) to a multiple of 28 px. Those patches are real tokens, inside
     `logical_n` and attended to. This function adds the second layer: zero rows after the last patch up
-    to `max_patches`, which attention masks.
+    to `padded_length`, which attention masks.
 
-    Returns `patches` (S, padded_patch_dim), `pos_emb` (S, hidden), `cos` and `sin` (S, head_dim),
-    `logical_n` = t*h*w, the number of real rows, and `frames` = t.
+    With S = `padded_length`, returns `patches` (S, padded_patch_dim), `pos_emb` (S, hidden), `cos` and `sin`
+    (S, head_dim), `logical_n` = t*h*w, the number of real rows, and `frames` = t.
     """
     t, h, w = check_pixel_values(pixel_values, grid_thws, config)
-    cos, sin = rope_tables(config, h, w, t)
+    cos, sin = rope_tables(config, h, w, padded_length, t)
     pos_emb = grid_pos_embeds(config, pos_emb_weight, t, h, w)
-    rows = config.max_patches
 
     def prepare(x: torch.Tensor) -> torch.Tensor:
-        return pad_rows(to_window_order(x, h, w, config.merge_kernel_size, t), rows)
+        return pad_rows(to_window_order(x, h, w, config.merge_kernel_size, t), padded_length)
 
     return {
         "patches": prepare(patch_rows(config, pixel_values)),

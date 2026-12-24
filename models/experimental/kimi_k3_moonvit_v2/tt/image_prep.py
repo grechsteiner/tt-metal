@@ -9,7 +9,7 @@ pad, uint8) and `pixels_to_patches` (normalize and patchify, float32); `image_to
 
 This is layer 1 of the padding: the image is padded with black on the bottom and right to a multiple
 of `merge_kernel_size * patch_size` (28 px), and after normalization that black is -1.0. Those pad
-patches are real tokens. Layer 2, the zero rows up to `max_patches`, is `host_prep.prepare_host_inputs`.
+patches are real tokens. Layer 2, the zero rows up to the length of its bucket, is `host_prep.prepare_host_inputs`.
 
 Every Pillow mode is accepted, converted as HF does: the image is resized in its own mode, and only
 then made RGB. HF leaves RGB pixels unchanged, even if a PNG names a transparent RGB color. In other

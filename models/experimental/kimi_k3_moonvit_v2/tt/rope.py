@@ -34,8 +34,12 @@ class RopeTensors(NamedTuple):
 
 
 class TT_Rope:
-    def __init__(self, config: MoonViTConfig, *, mesh_device: ttnn.MeshDevice, parallel: VisionParallel) -> None:
-        table_shape = (1, 1, config.max_patches, config.head_dim)
+    """The tables of one bucket, `padded_length` rows long."""
+
+    def __init__(
+        self, config: MoonViTConfig, *, padded_length: int, mesh_device: ttnn.MeshDevice, parallel: VisionParallel
+    ) -> None:
+        table_shape = (1, 1, padded_length, config.head_dim)
         self.cos = DeviceInput(table_shape, mesh_device=mesh_device, sp_axis=parallel.sp_axis)
         self.sin = DeviceInput(table_shape, mesh_device=mesh_device, sp_axis=parallel.sp_axis)
         self.trans_mat = DeviceInput((1, 1, 32, 32), mesh_device=mesh_device, sp_axis=None)
