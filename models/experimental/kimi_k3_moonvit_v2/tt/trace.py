@@ -2,8 +2,8 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Captured traces, replayed on command queue 0: one (`Trace`), several that hand tensors on, in order
-(`replay_in_order`), and the vision model as production traces it (`ModelTraces`).
+"""Captured traces, replayed on command queue 0: one (`Trace`), and the vision model as production traces it
+(`ModelTraces`).
 
 `ModelTraces` is the one way to trace `TT_MoonViT_Vision_Model`: the service (`service/media.py`) and the traced model
 tests use it, so the tests time what the service runs.
@@ -65,17 +65,9 @@ class Trace:
 
     def replay(self) -> ttnn.Tensor:
         """Run once on the current inputs and wait for it; returns `output`."""
-        return replay_in_order(self)
-
-
-def replay_in_order(*traces: Trace) -> ttnn.Tensor:
-    """Run each trace once, in order on command queue 0, so each starts after the one before has finished, then wait
-    once; returns the last one's `output`. For traces that hand a tensor on: a later trace reads an earlier one's
-    `output`, which must stay allocated (referenced) for as long as the later trace exists."""
-    for trace in traces:
-        trace._execute()
-    ttnn.synchronize_device(traces[-1].mesh_device)
-    return traces[-1].output
+        self._execute()
+        ttnn.synchronize_device(self.mesh_device)
+        return self.output
 
 
 class BucketTraces:
@@ -165,6 +157,8 @@ class ModelTraces:
             traces.encoder.release()
 
     def _execute(self, bucket: Bucket, frames: int) -> None:
+        """Enqueue both traces without waiting. They run in order on command queue 0, so the second starts after the
+        first has finished."""
         bucket.traces.encoder._execute()
         bucket.traces.merge_and_project[frames]._execute()
 
@@ -172,4 +166,6 @@ class ModelTraces:
         """`forward` on the current inputs of `bucket`, a grid of `frames` frames, and wait for it: the bucket's encoder
         trace, then its merge-and-project trace of `frames`. Takes what `prepare_inputs` / `prepare_image` return.
         Returns the second trace's output, bf16 [1, 1, S/(4*frames*sp), C] row major, valid until the next replay."""
-        return replay_in_order(bucket.traces.encoder, bucket.traces.merge_and_project[frames])
+        self._execute(bucket, frames)
+        ttnn.synchronize_device(self.mesh_device)
+        return bucket.traces.merge_and_project[frames].output

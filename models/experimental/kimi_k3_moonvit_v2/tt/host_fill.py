@@ -17,8 +17,7 @@ in place. What makes them fast:
   * RoPE cos and sin are sums of per-axis tables (`rope_window_rows`) instead of cos and sin evaluated per row.
 
 The patch fill, the one done for every image, is split across a small thread pool and runs in numpy, which releases
-the GIL. It avoids torch's own threads: from a pool thread, each torch op starts a thread team of its own, and after
-the service has been idle, waking torch's threads costs milliseconds per op.
+the GIL. It avoids torch's own threads: from a pool thread, each torch op starts a thread team of its own.
 """
 
 from __future__ import annotations
@@ -117,8 +116,7 @@ def normalized_patches_into(dst: torch.Tensor, pixels: np.ndarray, config: MoonV
     def work(i0: int, i1: int) -> None:
         # One window row of one frame per np.take: it copies its uint8 indices to intp first, and a copy of one window
         # row is small enough for the allocator to reuse freed memory. A copy of the whole share would be new memory on
-        # every call, and on a host with fragmented memory numpy's huge-page request for it can stall for hundreds of
-        # ms.
+        # every call.
         for i in range(i0, i1):
             # (window col, frame, kh, kw, c, py, px): the window order of this window row's rows
             dst_rows = out[i * rows_per_window_row : (i + 1) * rows_per_window_row].reshape(w // kw, t, kh, kw, 3, p, p)

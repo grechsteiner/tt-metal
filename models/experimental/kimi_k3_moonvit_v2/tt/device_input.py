@@ -172,10 +172,10 @@ class DeviceInput:
         """A host tensor over the staging buffer, with no copy: one shard per chip under the device tensor's topology,
         or, replicated, one tensor that the copy writes to every chip. The uint8 view is the same bytes, not a cast.
 
-        It uses the device tensor's own per-chip spec, so the staging bytes must be exactly that spec's host bytes. They
-        are for DRAM interleaved, which `_upload` allocates. A row-major tensor sharded with uneven shard widths pads its
-        rows, so the staging bytes no longer match: `host_tensor_from_bytes` rejects them, where a copy from a spec
-        built by hand would land the rows in the wrong place without an error."""
+        It uses the device tensor's own per-chip spec, so the staging bytes must be exactly that spec's host bytes.
+        They are for DRAM interleaved, which `_upload` allocates. A row-major tensor sharded with uneven shard widths
+        pads its rows, so the staging bytes no longer match: `host_tensor_from_bytes` rejects them, where a copy from
+        a spec built by hand would land the rows in the wrong place without an error."""
         raw = self._staging.view(torch.uint8).numpy()
         spec = self.tensor.spec  # per chip: [1, 1, rows / sp, width], or the whole shape when replicated
         if self.sp_axis is None:

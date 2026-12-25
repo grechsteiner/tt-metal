@@ -112,11 +112,12 @@ def check_ring_layer(
     tt.load_torch_state_dict(state)
 
     ((t, h, w),) = grid
+    n = t * h * w
     kernel = config.merge_kernel_size
-    x = random_tensor(h * w, config.hidden_size)
+    x = random_tensor(n, config.hidden_size)
     golden_inputs = (to_fp32(copy.deepcopy(block)), x.float(), *reference_rope(reference, torch.tensor(grid)))
     if real_rows_from_each_chip:
-        chips = sampled_rows(h * w, bucket.padded_length)
+        chips = sampled_rows(n, bucket.padded_length)
         query_rows = host_prep.window_order(t, h, w, kernel)[torch.cat(chips)].sort().values
         with torch.no_grad(), use_sampled_attention(query_rows):
             golden = reference_call(*golden_inputs)
@@ -127,10 +128,10 @@ def check_ring_layer(
     tt_rope = TT_Rope(config, padded_length=bucket.padded_length, mesh_device=mesh_device, parallel=parallel)
     rope = tt_rope.write(*host_prep.rope_tables(config, t, h, w, bucket.padded_length))
     x_window = host_prep.to_window_order(x, t, h, w, kernel)
-    logical_n = logical_length_tensor(mesh_device, h * w)
+    logical_n = logical_length_tensor(mesh_device, n)
     x_device = sp_shard(x_window, mesh_device, bucket.padded_length, input_dtype)
     out = tt(x_device, rope, logical_n, bucket.op_configs)
-    out = sp_gather(out, mesh_device, h * w)
+    out = sp_gather(out, mesh_device, n)
     if real_rows_from_each_chip:
         golden = host_prep.to_window_order(golden, t, h, w, kernel)
         assert_quality_per_chip(golden, out, chips, relative_rmse=relative_rmse)

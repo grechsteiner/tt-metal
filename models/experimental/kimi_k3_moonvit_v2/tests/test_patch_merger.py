@@ -30,34 +30,8 @@ from models.experimental.kimi_k3_moonvit_v2.tt.patch_merger import TT_Patch_Merg
 
 
 def check_patch_merger(mesh_device, config, bucket, grid) -> None:
-    """`grid` padded to the bucket's length; one chip runs its quarter (`ChipRows`)."""
-    tt = TT_Patch_Merger(one_chip_config(config))
-
-    ((_, h, w),) = grid
-    x = random_tensor(h * w, config.hidden_size)
-    (golden,) = tpool_patch_merger(x, torch.tensor(grid), merge_kernel_size=config.merge_kernel_size)
-    golden = golden.reshape(-1, config.merged_dim)
-
-    # A window is 4 consecutive rows and each chip's share is whole windows, so the merged tokens on
-    # the mesh are those of its patch rows.
-    rows = ChipRows(h * w, bucket.padded_length)
-    merged = ChipRows(h * w // config.merge_area, bucket.padded_length // config.merge_area)
-    out = tt(rows.shard(host_prep.to_window_order(x, 1, h, w, config.merge_kernel_size), mesh_device), 1)
-    # A pure copy: the result must match exactly.
-    golden, actual = merged.real_rows(golden), merged.gather(out, mesh_device)
-    assert_quality(golden, actual)
-    assert torch.equal(golden, actual)
-
-
-@P150
-@BUCKET_IMAGES
-def test_patch_merger(mesh_device, config, bucket, size):
-    check_patch_merger(mesh_device, config, bucket, bucket_grid(bucket, size))
-
-
-def check_video_patch_merger(mesh_device, config, bucket, grid) -> None:
-    """A chunk of t frames padded to the bucket's length; one chip runs its quarter (`ChipRows`). Each chip's share
-    is whole windows of 4t rows, so the merged tokens on the mesh are those of its patch rows."""
+    """An image or a chunk of t frames padded to the bucket's length; one chip runs its quarter (`ChipRows`). Each
+    chip's share is whole windows of 4t rows, so the merged tokens on the mesh are those of its patch rows."""
     tt = TT_Patch_Merger(one_chip_config(config))
 
     ((t, h, w),) = grid
@@ -71,12 +45,20 @@ def check_video_patch_merger(mesh_device, config, bucket, grid) -> None:
     out = tt(rows.shard(host_prep.to_window_order(x, t, h, w, config.merge_kernel_size), mesh_device), t)
     golden, actual = merged.real_rows(golden), merged.gather(out, mesh_device)
     assert_quality(golden, actual)
+    if t == 1:
+        assert torch.equal(golden, actual)  # a pure copy
+
+
+@P150
+@BUCKET_IMAGES
+def test_patch_merger(mesh_device, config, bucket, size):
+    check_patch_merger(mesh_device, config, bucket, bucket_grid(bucket, size))
 
 
 @P150
 @BUCKET_VIDEOS
 def test_patch_merger_video(mesh_device, config, bucket, t, size):
-    check_video_patch_merger(mesh_device, config, bucket, bucket_grid(bucket, size, t))
+    check_patch_merger(mesh_device, config, bucket, bucket_grid(bucket, size, t))
 
 
 @SIMULATOR

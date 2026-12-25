@@ -17,13 +17,13 @@ the resize: a frame is resized to a quarter of an image's patches, so the item c
 the shape of its pixels.
 
 The encoder runs on a (1, 4) ring of Blackhole chips, since attention is ring attention. Every grid is padded to the
-rows of the shortest bucket that holds it, 6,144, 24,576 or 73,728 (`tt/bucket_config.py:BUCKETS`), and `logical_n` is a
-device tensor, so one encoder trace per bucket (patch embed through the final norm,
-`TT_MoonViT_Vision_Model.encode`), captured in `load`, serves every size in it. The merger and projector (`merge_and_project`) depend on the grid's frame count t, 1
-for an image and up to `pos_emb_time` for a video segment, so `load` captures one small merge-and-project trace per
-bucket and t, each reading its bucket's encoder trace's output; encode replays the encoder trace of the item's bucket,
-then its merge-and-project trace of the item's t (`tt/trace.py:ModelTraces`). Only the encoder traces have collectives
-(ring attention).
+rows of the shortest bucket that holds it, 6,144, 24,576 or 73,728 (`tt/bucket_config.py:BUCKETS`), and `logical_n` is
+a device tensor, so one encoder trace per bucket (patch embed through the final norm,
+`TT_MoonViT_Vision_Model.encode`), captured in `load`, serves every size in it. The merger and projector
+(`merge_and_project`) depend on the grid's frame count t, 1 for an image and up to `pos_emb_time` for a video segment,
+so `load` captures one small merge-and-project trace per bucket and t, each reading its bucket's encoder trace's
+output; encode replays the encoder trace of the item's bucket, then its merge-and-project trace of the item's t
+(`tt/trace.py:ModelTraces`). Only the encoder traces have collectives (ring attention).
 
 ttnn is imported only where the chips are used, in `device_params` and `load`: `prepare`, `prepare_image`,
 `plan_video`, `prepare_video_segment`, `expansion` and `stored_nbytes` must also run in a process without ttnn, and
@@ -31,9 +31,9 @@ they are thread safe. PyAV is never imported: `plan_video` reads the `VideoInfo`
 `prepare_video_segment` the frames it hands over. With the option `stub_embeddings`, `load` and `encode` write
 seeded stand-in embeddings and use no chip, so the service and the prefill side can be tested without a ring.
 
-The constructor builds Kimi's tokenizer (`KimiTokenizer`; it needs `tiktoken`) from data files of a local checkpoint folder,
-its `weights_path` argument or else $KIMI_K3_HF_MODEL (`tokenizer_source`), and never downloads it. `expansion` uses
-it to tokenize each item's prompt. Each folder is loaded once per process.
+The constructor builds Kimi's tokenizer (`KimiTokenizer`; it needs `tiktoken`) from data files of a local checkpoint
+folder, its `weights_path` argument or else $KIMI_K3_HF_MODEL (`tokenizer_source`), and never downloads it.
+`expansion` uses it to tokenize each item's prompt. Each folder is loaded once per process.
 
 The service must not call `load`, `encode` or `close` from several threads at once: they share the device inputs and
 the captured traces.
@@ -136,7 +136,8 @@ def load_tokenizer(source: str) -> KimiTokenizer:
 class K3Image:
     pixels: np.ndarray
     """Resized and padded RGB image, uint8 [height, width, 3], alpha already composited; height and width are
-    multiples of 28. encode normalizes it and cuts it into patches straight into the device inputs (`TT_MoonViT_Vision_Model.prepare_image`)."""
+    multiples of 28. encode normalizes it and cuts it into patches straight into the device inputs
+    (`TT_MoonViT_Vision_Model.prepare_image`)."""
     grid_h: int
     """Image-token rows: height / 28 (14x14 patches merged 2x2)."""
     grid_w: int
@@ -301,10 +302,11 @@ class KimiK3Media:
     def prepare_video_segment(self, frames: Sequence[av.VideoFrame], segment: KimiK3VideoSegment) -> K3VideoItem:
         """Convert and resize one segment's decoded frames on the CPU, the video counterpart of `prepare_image`:
         `frames` are the frames `segment.frame_indices` names, in that order, in the pixel format they were decoded
-        to and already turned by the rotation tag, so of the size `plan_video` was given. Each is converted to RGB with the frame's own colour metadata (`av.VideoFrame.to_ndarray`) and resized at
-        the per-frame limit (`tt/video_prep.py:segment_frames`). An alpha plane is dropped: Moonshot has published no
-        video path whose handling of it this could match. The item holds no frame, so the service may free them, and
-        it pickles as one array.
+        to and already turned by the rotation tag, so of the size `plan_video` was given. Each is converted to RGB
+        with the frame's own colour metadata (`av.VideoFrame.to_ndarray`) and resized at the per-frame limit
+        (`tt/video_prep.py:segment_frames`). An alpha plane is dropped: Moonshot has published no video path whose
+        handling of it this could match. The item holds no frame, so the service may free them, and it pickles as one
+        array.
 
         ValueError for frames that are not the segment's in number or size."""
         pixels = segment_frames([frame.to_ndarray(format="rgb24") for frame in frames], segment, self.config)

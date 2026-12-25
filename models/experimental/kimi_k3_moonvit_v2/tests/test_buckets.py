@@ -45,6 +45,8 @@ from models.experimental.kimi_k3_moonvit_v2.tt.model_config import check_grid, r
 from models.experimental.kimi_k3_moonvit_v2.tt.video_prep import plan_video
 
 OP_CONFIGS = BUCKETS[0].op_configs
+# `resolve_parallel`'s mesh, factor and CCL for the ring, with no device.
+RING_ARGUMENTS = (SimpleNamespace(shape=(1, RING_SIZE)), ParallelFactor(RING_SIZE, 1), object())
 EACH_FRAME_COUNT = pytest.mark.parametrize("t", ALL_FRAME_COUNTS)
 
 
@@ -163,22 +165,20 @@ def test_select_bucket_skips_buckets_that_do_not_serve_the_frame_count(config, e
 def test_bucket_length_multiple(config, expect_error, frame_counts, multiple):
     """The ring takes a bucket of that length for those frame counts, and not one 256 rows longer."""
     assert bucket_length_multiple(frame_counts) == multiple
-    ring = (SimpleNamespace(shape=(1, RING_SIZE)), ParallelFactor(RING_SIZE, 1), object())
 
     def with_length(padded_length: int):
         return dataclasses.replace(config, buckets=(BucketConfig(padded_length, OP_CONFIGS, frame_counts),))
 
-    assert resolve_parallel(*ring, with_length(multiple)).sp_factor == RING_SIZE
+    assert resolve_parallel(*RING_ARGUMENTS, with_length(multiple)).sp_factor == RING_SIZE
     with expect_error(ValueError, f"must be a multiple of {multiple}"):
-        resolve_parallel(*ring, with_length(multiple + 256))
+        resolve_parallel(*RING_ARGUMENTS, with_length(multiple + 256))
 
 
 @pytest.mark.parametrize("name", ["q_chunk_size", "k_chunk_size"])
 def test_rejects_chunks_that_are_not_whole_tiles(config, expect_error, name):
     bucket = BucketConfig(SHORT_BUCKET_LENGTH, op_configs=OP_CONFIGS._replace(**{name: 100}))
-    ring = (SimpleNamespace(shape=(1, RING_SIZE)), ParallelFactor(RING_SIZE, 1), object())
     with expect_error(ValueError, f"{name}=100 of the 6144-row bucket"):
-        resolve_parallel(*ring, dataclasses.replace(config, buckets=(bucket,)))
+        resolve_parallel(*RING_ARGUMENTS, dataclasses.replace(config, buckets=(bucket,)))
 
 
 def test_check_buckets_rejects(config, expect_error):

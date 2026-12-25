@@ -1,28 +1,27 @@
 # Kimi-K3 MoonViT-V2 vision encoder
 
-The vision path of [Kimi-K3](https://huggingface.co/moonshotai/Kimi-K3): patch embedding (14x14 px
-patches), 27 encoder blocks, the final norm, the 2x2 patch merger and the projector to the language
-model's width (7168). One still image, or one video chunk of up to 4 frames, per call; no packing. For a chunk,
-each frame's position embeddings get the fixed time embedding, RoPE repeats per frame, attention runs over
-every frame together, and the merger averages each window over the frames (`tt/patch_merger.py`). Videos are
-sampled at up to 8 frames a second, each frame resized to 16,384 patches (a quarter of an image's), fewer frames
-over the 655,360-patch budget or over 640 frames, frames under 39 tokens a chunk rejected (both limits ours), and grouped in chunks of up to 4 (`tt/video_prep.py`, following SGLang's Kimi-K3
-video path, which matches Moonshot's hosted API; Moonshot has released no K3 video processor).
+The vision path of [Kimi-K3](https://huggingface.co/moonshotai/Kimi-K3): patch embedding (14x14 px patches), 27
+encoder blocks, the final norm, the 2x2 patch merger and the projector to the language model's width (7168). One still
+image, or one video chunk of up to 4 frames, per call; no packing. For a chunk, each frame's position embeddings get
+the fixed time embedding, RoPE repeats per frame, attention runs over every frame together, and the merger averages
+each window over the frames (`tt/patch_merger.py`). Videos are sampled at up to 8 frames a second, each frame resized
+to 16,384 patches (a quarter of an image's), fewer frames over the 655,360-patch budget or over 640 frames, frames
+under 39 tokens a chunk rejected (both limits ours), and grouped in chunks of up to 4 (`tt/video_prep.py`, following
+SGLang's Kimi-K3 video path, which matches Moonshot's hosted API; Moonshot has released no K3 video processor).
 
-Layout: a ring of 4 Blackhole chips along mesh axis 1 (`(1, 4)` mesh, 2 links, `FABRIC_2D_TORUS_X`);
-on a LoudBox (2x4) the tests use the first row. Patches are put in window order (each 2x2 merge
-window's four patches consecutive), padded to the length of their bucket (see [Buckets](#buckets)) and split
-along the ring, so the merger is a reshape on each chip. Attention is ring attention with the padding
-masked; everything else is sequence parallel. Weights are bf16 and replicated. Activations are bf16,
-except the encoder's residual stream, which is fp32 (`tt/vision_block.py`). Activations are in DRAM,
-except in the encoder blocks: the norm outputs, the wo and fc1 outputs and the RoPE tables for each layer's RoPE calls are in L1, and none
-is allocated while a ring attention runs. All matmuls accumulate in fp32. The encoder's
-linears (wqkv, wo, fc0, fc1) are HiFi3 with packer L1 accumulation, and ring attention is HiFi3 with
-the approximate exp (`tt/model_config.py`); the norms, patch embed and projector are HiFi4.
-The linears run `ttnn.experimental.minimal_matmul`, except patch embed, which runs `ttnn.linear`
-with a 2D program config (`tt/linear.py`), with block sizes per layer and bucket in `tt/bucket_config.py`. The
-encoder norms, which cast the fp32 residual stream to bf16, and the final norm run
-`ttnn.experimental.dit_fused_distributed_rmsnorm` without a cluster axis (`tt/rms_norm.py`).
+Layout: a ring of 4 Blackhole chips along mesh axis 1 (`(1, 4)` mesh, 2 links, `FABRIC_2D_TORUS_X`); on a LoudBox
+(2x4) the tests use the first row. Patches are put in window order (each 2x2 merge window's four patches consecutive),
+padded to the length of their bucket (see [Buckets](#buckets)) and split along the ring, so the merger is a reshape on
+each chip. Attention is ring attention with the padding masked; everything else is sequence parallel. Weights are bf16
+and replicated. Activations are bf16, except the encoder's residual stream, which is fp32 (`tt/vision_block.py`).
+Activations are in DRAM, except in the encoder blocks: the norm outputs, the wo and fc1 outputs and the RoPE tables
+for each layer's RoPE calls are in L1, and none is allocated while a ring attention runs. All matmuls accumulate in
+fp32. The encoder's linears (wqkv, wo, fc0, fc1) are HiFi3 with packer L1 accumulation, and ring attention is HiFi3
+with the approximate exp (`tt/model_config.py`); the norms, patch embed and projector are HiFi4. The linears run
+`ttnn.experimental.minimal_matmul`, except patch embed, which runs `ttnn.linear` with a 2D program config
+(`tt/linear.py`), with block sizes per layer and bucket in `tt/bucket_config.py`. The encoder norms, which cast the
+fp32 residual stream to bf16, and the final norm run `ttnn.experimental.dit_fused_distributed_rmsnorm` without a
+cluster axis (`tt/rms_norm.py`).
 
 ## Buckets
 
@@ -52,7 +51,8 @@ Then add its test grids to `BUCKET_GRIDS` in `tests/grids.py`, the one table the
 Also add its two perf grids, with their time limits, to `PERF_CASES` there.
 
 `ModelTraces` (`tt/trace.py`) allocates and captures all of them together, in an order that keeps a replay of one from
-writing over what another needs; the output of a replay must be read before the next one. All traces share the trace region, `TRACE_REGION_SIZE`.
+writing over what another needs; the output of a replay must be read before the next one. All traces share the trace
+region, `TRACE_REGION_SIZE`.
 
 ## How the values were chosen
 
@@ -71,15 +71,16 @@ How the op configs, the same in every bucket of `BUCKETS`, were picked:
 
 Two other choices were made for speed:
 
-- **Fabric packets** (`tt/ccl.py`): 15,232 bytes instead of the default 4,352. Ring attention's K/V all-gather moves each
-  chip's whole padded K and V on every call; in a sweep on a LoudBox ring the op was faster with the larger packets, most
-  of all at small images, and its outputs were unchanged.
-- **Merger reshape** (`tt/patch_merger.py`): on row-major rows, which was faster on one chip at the production shape than
-  a reshape of the tiled tensor.
+- **Fabric packets** (`tt/ccl.py`): 15,232 bytes instead of the default 4,352. Ring attention's K/V all-gather moves
+  each chip's whole padded K and V on every call; in a sweep on a LoudBox ring the op was faster with the larger
+  packets, most of all at small images, and its outputs were unchanged.
+- **Merger reshape** (`tt/patch_merger.py`): on row-major rows, which was faster on one chip at the production shape
+  than a reshape of the tiled tensor.
 
 The LoudBox time limits in `PERF_CASES` (`tests/grids.py`) are set around the average of three separate runs with real
 weights: about 5% either side in the two longer buckets, and about 15% in the shortest, because a small image's time
-differed by that much between two days. The two shorter buckets have no Galaxy limits: they have not been timed there.
+differed by that much between two days. The headroom keeps run-to-run noise from failing the test. The two shorter
+buckets have no Galaxy limits: they have not been timed there.
 
 ## Structure
 
@@ -235,10 +236,10 @@ Row-wise tests run on one P150 (`p150`) standing in for one ring chip: it runs t
 quarter of the padded sequence (`ChipRows`), 1,536, 6,144 or 18,432 rows.
 
 Row-wise, attention and block tests run each bucket (ids `6144`, `24576` and `73728`), and `test_vision_model.py` runs
-each grid in every bucket that holds it. Buckets are compared with the reference, not with each other: their outputs can
-differ slightly. Within a bucket, traced and untraced outputs must match exactly. `test_replay_alternates_buckets`
-replays every bucket's traces in turn; run it with `TT_METAL_TRACE_ALLOC_TRACKING=1` to also have ttnn check for buffers a replay
-could overwrite.
+each grid in every bucket that holds it. Buckets are compared with the reference, not with each other: their outputs
+can differ slightly. Within a bucket, traced and untraced outputs must match exactly. `test_replay_alternates_buckets`
+replays every bucket's traces in turn; run it with `TT_METAL_TRACE_ALLOC_TRACKING=1` to also have ttnn check for
+buffers a replay could overwrite.
 
 Input shapes, all in `tests/grids.py`:
 

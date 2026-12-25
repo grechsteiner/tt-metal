@@ -177,9 +177,8 @@ FULL_SIZE_IMAGES = {
 
 class PerfCase(NamedTuple):
     """A grid `test_model_trace_perf` times, and the (lower, upper) limits in ms on one traced replay of it, per system
-    mesh, with headroom around the current time so run-to-run noise does not fail it. Falling below the lower limit
-    means the model got faster (or skipped work): check it and tighten both limits. With no limits for the system mesh,
-    the time is only logged."""
+    mesh. A time below the lower limit means the model got faster (or skipped work): check it and tighten both limits.
+    With no limits for the system mesh, the time is only logged."""
 
     grid: tuple[int, int, int]
     limits_ms: dict[tuple[int, int], tuple[float, float]]

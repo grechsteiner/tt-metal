@@ -63,10 +63,8 @@ from models.experimental.kimi_k3_moonvit_v2.tests.grids import FULL_SIZE_IMAGES,
 from models.experimental.kimi_k3_moonvit_v2.tests import host_prep
 from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import BUCKETS, select_bucket
 from models.experimental.kimi_k3_moonvit_v2.tt.model_config import compute_kernel_config, resolve_parallel
-from models.experimental.kimi_k3_moonvit_v2.tt.patch_embed import TT_Patch_Embed
 from models.experimental.kimi_k3_moonvit_v2.tt.rope import TT_Rope
 from models.experimental.kimi_k3_moonvit_v2.tt.vision_block import TT_Vision_Block
-from models.experimental.kimi_k3_moonvit_v2.tt.vision_model import TT_MoonViT_Encoder
 
 SEED = 0
 TRACE_LAYER = 0
@@ -134,7 +132,7 @@ def check_quality(
     assert_quality_parts(parts, pcc, relative_rmse, label)
 
 
-def to_host(t: ttnn.Tensor, mesh_device: int, config, image_grid) -> torch.Tensor:
+def to_host(t: ttnn.Tensor, mesh_device: ttnn.MeshDevice, config, image_grid) -> torch.Tensor:
     """Gather the device rows and put them back in raster order."""
     h, w = image_grid
     return host_prep.from_window_order(sp_gather(t, mesh_device, h * w), 1, h, w, config.merge_kernel_size)
@@ -236,31 +234,11 @@ def test_full_size_layer_trace(mesh_device, config, reference, saved, image_grid
         logger.info(f"full-size {h}x{w} layer {layer}: {milliseconds / 2:.3f} ms per traced layer")
 
 
-def encoder_inputs(mesh_device, config, reference, image_grid):
-    """`(patch_embed, encoder, inputs, parallel)`: both modules with the checkpoint's weights, and the
-    device inputs for the pixels `goldens.py` used, held on device, with the op configs of the image's bucket."""
-    parallel = resolve_parallel(mesh_device, *ring_parallel(mesh_device), config)
-    kernel_config = compute_kernel_config(mesh_device)
-    tower = reference.vision_tower
-    patch_embed = TT_Patch_Embed(config, mesh_device=mesh_device, compute_kernel_config=kernel_config)
-    patch_embed.load_torch_state_dict(tower.patch_embed.state_dict())
-    encoder = TT_MoonViT_Encoder(
-        config, mesh_device=mesh_device, parallel=parallel, compute_kernel_config=kernel_config
-    )
-    encoder.load_torch_state_dict(tower.encoder.state_dict())
-
+def model_inputs(mesh_device, config, reference, image_grid):
+    """`(model, pixels, grid_thws)`: the full model with the checkpoint's weights, and the pixels `goldens.py` used."""
+    tt = build_model(mesh_device, config, reference)
     pixels, grid_thws = random_patches(config, [(1, *image_grid)], SEED)
-    bucket = select_bucket(config, 1, *image_grid)
-    host = host_prep.prepare_host_inputs(config, patch_embed.pos_emb_weight, pixels, grid_thws, bucket.padded_length)
-    tt_rope = TT_Rope(config, padded_length=bucket.padded_length, mesh_device=mesh_device, parallel=parallel)
-    inputs = {
-        "patches": sp_shard(host["patches"], mesh_device, bucket.padded_length, layout=ttnn.ROW_MAJOR_LAYOUT),
-        "pos_emb": sp_shard(host["pos_emb"], mesh_device, bucket.padded_length, ttnn.float32),
-        "rope": tt_rope.write(host["cos"], host["sin"]),
-        "logical_n": logical_length_tensor(mesh_device, host["logical_n"]),
-        "op_configs": bucket.op_configs,
-    }
-    return patch_embed, encoder, inputs, parallel
+    return tt, pixels, grid_thws
 
 
 def check_encoder(saved, out, config, parallel, image_grid, label=""):
@@ -281,8 +259,10 @@ def check_encoder(saved, out, config, parallel, image_grid, label=""):
 def test_full_size_encoder(mesh_device, config, reference, saved, image_grid):
     """Patch embed then all 27 blocks and the final norm on the same pixels `goldens.py` used, against
     the saved patch-embed and `final_layernorm` outputs."""
-    patch_embed, encoder, inputs, parallel = encoder_inputs(mesh_device, config, reference, image_grid)
-    x = patch_embed(inputs["patches"], inputs["pos_emb"], inputs["op_configs"])
+    tt, pixels, grid_thws = model_inputs(mesh_device, config, reference, image_grid)
+    bucket, _ = tt.prepare_inputs(pixels, grid_thws)
+    inputs = bucket.encoder_inputs()
+    x = tt.vision_tower.patch_embed(inputs["patches"], inputs["pos_emb"], inputs["op_configs"])
     # Checked first so a wrong encoder input is reported as such, not as an encoder error.
     check_quality(
         saved("patch_embed"),
@@ -290,12 +270,12 @@ def test_full_size_encoder(mesh_device, config, reference, saved, image_grid):
         LAYER_PCC,
         LAYER_RELATIVE_RMSE,
         config,
-        parallel.sp_factor,
+        tt.parallel.sp_factor,
         image_grid,
         "patch embed",
     )
-    out = encoder(x, inputs["rope"], inputs["logical_n"], inputs["op_configs"])
-    check_encoder(saved, to_host(out, mesh_device, config, image_grid), config, parallel, image_grid)
+    out = tt.vision_tower.encoder(x, inputs["rope"], inputs["logical_n"], inputs["op_configs"])
+    check_encoder(saved, to_host(out, mesh_device, config, image_grid), config, tt.parallel, image_grid)
 
 
 @RING_TRACE
@@ -320,13 +300,6 @@ def test_full_size_encoder_trace(mesh_device, config, reference, saved, image_gr
             f"full-size {h}x{w} patch embed + {config.num_hidden_layers}-layer encoder (encoder trace)",
             bucket,
         )
-
-
-def model_inputs(mesh_device, config, reference, image_grid):
-    """`(model, pixels, grid_thws)`: the full model with the checkpoint's weights, and the pixels `goldens.py` used."""
-    tt = build_model(mesh_device, config, reference)
-    pixels, grid_thws = random_patches(config, [(1, *image_grid)], SEED)
-    return tt, pixels, grid_thws
 
 
 def check_model(saved, out, config, parallel, image_grid, label=""):

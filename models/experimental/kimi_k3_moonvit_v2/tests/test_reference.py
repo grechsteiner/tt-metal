@@ -111,7 +111,7 @@ def test_chip_rows():
     assert torch.equal(chip.padded_rows(x), torch.tensor([[8.0], [9.0], [0.0], [0.0]]))
     # An already padded tensor gives the same rows.
     assert torch.equal(chip.padded_rows(torch.nn.functional.pad(x, (0, 0, 0, 6))), chip.padded_rows(x))
-    assert ChipRows(16, 16, None).start == 12 and ChipRows(3, 16).start == 0
+    assert ChipRows(16, 16).start == 12 and ChipRows(3, 16).start == 0
 
 
 def test_one_device_runs_at_most_a_ring_chips_share(config, expect_error):
