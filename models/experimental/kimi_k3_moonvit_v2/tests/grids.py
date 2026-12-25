@@ -89,6 +89,21 @@ def bucket_grid(bucket: BucketConfig, size: str, t: int = 1) -> list[tuple[int, 
     return [(t, *BUCKET_GRIDS[bucket.padded_length][t][size])]
 
 
+def alternating_grids() -> list[list[tuple[int, int, int]]]:
+    """The cases of `test_replay_alternates_buckets`: in each, the "large" grid of every bucket, in BUCKETS order, at
+    a frame count that moves on by one from bucket to bucket and from case to case, so over the cases every bucket
+    gets every frame count it serves. With three buckets of 1 to 4 frames, the frame counts are (1, 2, 3), (2, 3, 4),
+    (3, 4, 1) and (4, 1, 2)."""
+    cases = []
+    for case in range(max(len(bucket.frame_counts) for bucket in BUCKETS)):
+        grids = []
+        for i, bucket in enumerate(BUCKETS):
+            t = bucket.frame_counts[(case + i) % len(bucket.frame_counts)]
+            grids += bucket_grid(bucket, "large", t)
+        cases.append(grids)
+    return cases
+
+
 def _bucket_image_params(*sizes: str):
     """Parametrizes `bucket` and `size` over every bucket and `sizes` of its images, ids `<padded_length>-<size>`."""
     cases = [pytest.param(bucket, size, id=f"{bucket_id(bucket)}-{size}") for bucket in BUCKETS for size in sizes]

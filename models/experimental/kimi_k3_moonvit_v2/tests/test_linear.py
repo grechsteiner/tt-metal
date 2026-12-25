@@ -8,7 +8,7 @@ count it sees in the model."""
 
 from __future__ import annotations
 
-import functools
+from operator import attrgetter
 
 import pytest
 import torch
@@ -39,34 +39,29 @@ from models.experimental.kimi_k3_moonvit_v2.tt.patch_embed import TT_Patch_Embed
 from models.experimental.kimi_k3_moonvit_v2.tt.projector import TT_Projector
 from models.experimental.kimi_k3_moonvit_v2.tt.vision_block import TT_Vision_Block
 
-# Per-layer linears: reference path under `vision_tower.encoder.blocks.0`, path in
-# `TT_Vision_Block`, and field of the bucket's `OpConfigs`. They see every patch.
+# Per-layer linears, by their field of the bucket's `OpConfigs`: reference path under `vision_tower.encoder.blocks.0`
+# and path in `TT_Vision_Block`. They see every patch.
 ENCODER_LINEARS = {
-    "wqkv": ("wqkv", "attention.wqkv", "wqkv"),
-    "wo": ("wo", "attention.wo", "wo"),
-    "mlp_fc0": ("mlp.fc0", "mlp.fc0", "mlp_fc0"),
-    "mlp_fc1": ("mlp.fc1", "mlp.fc1", "mlp_fc1"),
+    "wqkv": ("wqkv", "attention.wqkv"),
+    "wo": ("wo", "attention.wo"),
+    "mlp_fc0": ("mlp.fc0", "mlp.fc0"),
+    "mlp_fc1": ("mlp.fc1", "mlp.fc1"),
 }
 L1_INPUT_LINEARS = {"attention.wqkv", "mlp.fc0"}
-ENCODER_LINEAR_PATHS = pytest.mark.parametrize("paths", ENCODER_LINEARS.values(), ids=ENCODER_LINEARS.keys())
-# Projector linears: reference path, path in `TT_Projector`, and field of the bucket's `OpConfigs`. They see
+EACH_ENCODER_LINEAR = pytest.mark.parametrize("name", ENCODER_LINEARS)
+# Projector linears, by their field of the bucket's `OpConfigs`: reference path and path in `TT_Projector`. They see
 # merged tokens, a quarter of the rows.
 PROJECTOR_LINEARS = {
-    "projector_fc0": ("mm_projector.proj.0", "fc0", "projector_fc0"),
-    "projector_fc1": ("mm_projector.proj.2", "fc1", "projector_fc1"),
+    "projector_fc0": ("mm_projector.proj.0", "fc0"),
+    "projector_fc1": ("mm_projector.proj.2", "fc1"),
 }
-PROJECTOR_LINEAR_PATHS = pytest.mark.parametrize("paths", PROJECTOR_LINEARS.values(), ids=PROJECTOR_LINEARS.keys())
+EACH_PROJECTOR_LINEAR = pytest.mark.parametrize("name", PROJECTOR_LINEARS)
 
 RELATIVE_RMSE = 0.003
 PATCH_EMBED_RELATIVE_RMSE = 0.004
 
 # Reference GELU for each `Linear.activation_fn`.
 _GELU_APPROXIMATION = {"gelu": "none", "gelu_tanh": "tanh"}
-
-
-def submodule(module, path: str) -> Linear:
-    """The submodule at dotted `path`, e.g. `attention.wqkv`."""
-    return functools.reduce(getattr, path.split("."), module)
 
 
 def check_linear(
@@ -91,9 +86,9 @@ def check_linear(
     assert_quality(golden, actual, relative_rmse=RELATIVE_RMSE)
 
 
-def check_encoder_linear(mesh_device, config, reference, paths, bucket, grid) -> None:
+def check_encoder_linear(mesh_device, config, reference, name, bucket, grid) -> None:
     """A linear of the first block. `grid` is padded to the bucket's length; one chip runs its quarter (`ChipRows`)."""
-    reference_path, tt_path, blocks_field = paths
+    reference_path, tt_path = ENCODER_LINEARS[name]
     tt_config = one_chip_config(config)
     block = TT_Vision_Block(
         tt_config,
@@ -106,14 +101,14 @@ def check_encoder_linear(mesh_device, config, reference, paths, bucket, grid) ->
     # wqkv and fc0 read their norm's output from L1 (vision_block.py).
     input_memory_config = ttnn.L1_MEMORY_CONFIG if tt_path in L1_INPUT_LINEARS else ttnn.DRAM_MEMORY_CONFIG
     rows = ChipRows(h * w, bucket.padded_length)
-    blocks = getattr(bucket.op_configs, blocks_field)
-    check_linear(mesh_device, submodule(block, tt_path), torch_linear, rows, blocks, input_memory_config)
+    blocks = getattr(bucket.op_configs, name)
+    check_linear(mesh_device, attrgetter(tt_path)(block), torch_linear, rows, blocks, input_memory_config)
 
 
-def check_projector_linear(mesh_device, config, reference, paths, bucket, grid) -> None:
+def check_projector_linear(mesh_device, config, reference, name, bucket, grid) -> None:
     """The merged tokens of `grid`, padded to a quarter of the bucket's length (its length after merging);
     one chip runs its quarter (`ChipRows`)."""
-    reference_path, tt_path, blocks_field = paths
+    reference_path, tt_path = PROJECTOR_LINEARS[name]
     projector = TT_Projector(
         one_chip_config(config),
         mesh_device=mesh_device,
@@ -121,8 +116,8 @@ def check_projector_linear(mesh_device, config, reference, paths, bucket, grid) 
     )
     ((_, h, w),) = grid
     rows = ChipRows(h * w // config.merge_area, bucket.padded_length // config.merge_area)
-    blocks = getattr(bucket.op_configs, blocks_field)
-    check_linear(mesh_device, submodule(projector, tt_path), reference.get_submodule(reference_path), rows, blocks)
+    blocks = getattr(bucket.op_configs, name)
+    check_linear(mesh_device, attrgetter(tt_path)(projector), reference.get_submodule(reference_path), rows, blocks)
 
 
 def check_patch_embed_linear(mesh_device, config, reference, bucket, grid) -> None:
@@ -149,33 +144,33 @@ def check_patch_embed_linear(mesh_device, config, reference, bucket, grid) -> No
 @P150
 @SYNTHETIC
 @BUCKET_PATCH_COUNTS
-@ENCODER_LINEAR_PATHS
-def test_encoder_linear(mesh_device, config, reference, bucket, size, paths):
-    check_encoder_linear(mesh_device, config, reference, paths, bucket, bucket_grid(bucket, size))
+@EACH_ENCODER_LINEAR
+def test_encoder_linear(mesh_device, config, reference, bucket, size, name):
+    check_encoder_linear(mesh_device, config, reference, name, bucket, bucket_grid(bucket, size))
 
 
 @SIMULATOR
 @SYNTHETIC
-@ENCODER_LINEAR_PATHS
-def test_encoder_linear_small(mesh_device, config, reference, paths):
+@EACH_ENCODER_LINEAR
+def test_encoder_linear_small(mesh_device, config, reference, name):
     """Sized for ttsim: one chip's quarter of SIMULATOR_BUCKET."""
-    check_encoder_linear(mesh_device, config, reference, paths, SIMULATOR_BUCKET, SIMULATOR_GRID)
+    check_encoder_linear(mesh_device, config, reference, name, SIMULATOR_BUCKET, SIMULATOR_GRID)
 
 
 @P150
 @SYNTHETIC
 @BUCKET_PATCH_COUNTS
-@PROJECTOR_LINEAR_PATHS
-def test_projector_linear(mesh_device, config, reference, bucket, size, paths):
-    check_projector_linear(mesh_device, config, reference, paths, bucket, bucket_grid(bucket, size))
+@EACH_PROJECTOR_LINEAR
+def test_projector_linear(mesh_device, config, reference, bucket, size, name):
+    check_projector_linear(mesh_device, config, reference, name, bucket, bucket_grid(bucket, size))
 
 
 @SIMULATOR
 @SYNTHETIC
-@PROJECTOR_LINEAR_PATHS
-def test_projector_linear_small(mesh_device, config, reference, paths):
+@EACH_PROJECTOR_LINEAR
+def test_projector_linear_small(mesh_device, config, reference, name):
     """Sized for ttsim: one chip's quarter of SIMULATOR_BUCKET."""
-    check_projector_linear(mesh_device, config, reference, paths, SIMULATOR_BUCKET, SIMULATOR_GRID)
+    check_projector_linear(mesh_device, config, reference, name, SIMULATOR_BUCKET, SIMULATOR_GRID)
 
 
 @P150

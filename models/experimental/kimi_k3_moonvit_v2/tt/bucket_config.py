@@ -36,7 +36,7 @@ MAX_FRAME_PATCHES = 17856
 MAX_CHUNK_PATCHES = TEMPORAL_MERGE_KERNEL_SIZE * MAX_FRAME_PATCHES  # 71,424
 # The layout the model targets: a padded sequence split over a ring of RING_SIZE chips.
 RING_SIZE = 4
-TILE_ROWS = 32
+TILE_SIZE = 32  # rows and columns of a tile
 # Default `MoonViTConfig.merge_kernel_size`.
 MERGE_KERNEL_SIZE = (2, 2)
 ALL_FRAME_COUNTS = tuple(range(1, TEMPORAL_MERGE_KERNEL_SIZE + 1))
@@ -50,7 +50,7 @@ def bucket_length_multiple(
     """What the length of a bucket that serves grids of `frame_counts` frames must be a multiple of: each of
     `sp_factor` chips' share is then a whole number of 32-row tiles after the merge of t frames of 2x2 windows
     (`TT_Patch_Merger`), for every t."""
-    return sp_factor * merge_area * TILE_ROWS * math.lcm(*frame_counts)
+    return sp_factor * merge_area * TILE_SIZE * math.lcm(*frame_counts)
 
 
 # The lengths of the short, medium and long buckets (`BUCKETS`).
@@ -214,7 +214,7 @@ def check_bucket_split(config: MoonViTConfig, sp_factor: int) -> None:
             )
         for name in ("q_chunk_size", "k_chunk_size"):
             size = getattr(bucket.op_configs, name)
-            if size <= 0 or size % TILE_ROWS:
+            if size <= 0 or size % TILE_SIZE:
                 raise ValueError(
-                    f"{name}={size} of the {bucket.padded_length}-row bucket is not a multiple of {TILE_ROWS}"
+                    f"{name}={size} of the {bucket.padded_length}-row bucket is not a multiple of {TILE_SIZE}"
                 )

@@ -152,21 +152,15 @@ class TT_MoonViT_Vision_Model(Module):
             Bucket(bucket_config, config, mesh_device=mesh_device, parallel=self.parallel)
             for bucket_config in sorted(config.buckets, key=lambda bucket_config: bucket_config.padded_length)
         )
+        self._bucket_of_config = {bucket.bucket_config: bucket for bucket in self.buckets}
         # read_output's host buffer for one chip's shard: (output shape, uint16 rows, host tensor that borrows them).
         # Kept until a one-chip read of another output shape (another bucket or frame count) replaces it.
         self._readback: tuple | None = None
 
-    def bucket(self, padded_length: int) -> Bucket:
-        """The bucket of length `padded_length`."""
-        for bucket in self.buckets:
-            if bucket.padded_length == padded_length:
-                return bucket
-        raise ValueError(f"no bucket of {padded_length} rows: {[bucket.padded_length for bucket in self.buckets]}")
-
     def _bucket_for(self, t: int, h: int, w: int, bucket: Bucket | None) -> Bucket:
         """`bucket` if it holds the grid, else ValueError; without one, the shortest that does (`select_bucket`)."""
         if bucket is None:
-            return self.bucket(select_bucket(self.config, t, h, w).padded_length)
+            return self._bucket_of_config[select_bucket(self.config, t, h, w)]
         if not bucket.bucket_config.holds(t, h, w):
             raise ValueError(
                 f"grid {t}x{h}x{w} does not fit the bucket of {bucket.padded_length} rows for "

@@ -11,7 +11,7 @@ in place. What makes them fast:
   * Only the image's `h*w` rows are built: the padding to the bucket's rows is already zero in the staging buffers.
   * Patches go from uint8 pixels to normalized, window-ordered bf16 rows through a 256-entry table of the
     normalized values (`normalized_patches_into`), with no float copy of the image.
-  * The 64x64 position table is interpolated as a batch of channel chunks (`PosEmbedTable`): torch runs the
+  * The 64x64 position table is interpolated as a batch of channel chunks (`channel_chunks`): torch runs the
     reference's single interpolation on one thread, and spreads a batch over its threads. Each chunk is
     channels-last, so it takes the same kernel and the same per-element arithmetic as the whole table.
   * RoPE cos and sin are sums of per-axis tables (`rope_window_rows`) instead of cos and sin evaluated per row.
@@ -147,62 +147,55 @@ def patch_values_into(
     dst[:, :pd].view(h // kh, w // kw, t, kh, kw, pd).copy_(frames)
 
 
-class PosEmbedTable:
-    """`tests.host_prep.grid_pos_embeds` in window order, from the weight's channel chunks interpolated as one batch."""
+def channel_chunks(weight: torch.Tensor) -> torch.Tensor | None:
+    """The (H, W, C) position table as a batch of channel chunks, (C / chunk, chunk, H, W), channels-last; None for a
+    weight that cannot be cut this way, which `pos_embeds` interpolates whole.
 
-    def __init__(self, weight: torch.Tensor, config: MoonViTConfig) -> None:
-        self.weight = weight
-        self.config = config
-        height, width, hidden = weight.shape
-        self.time = time_embeds(hidden, config.pos_emb_time)
-        # The reference permutes the contiguous (H, W, C) weight to (1, C, H, W), which is channels-last, so torch
-        # takes its channels-last kernel, which runs on one thread. Here the channels are cut into chunks that form
-        # a batch, (C / chunk, chunk, H, W), channels-last: the same kernel and the same per-element arithmetic, but
-        # torch spreads the batch over its threads.
-        batched = (
-            weight.is_contiguous() and weight.dtype in (torch.float32, torch.bfloat16) and hidden % POS_EMB_CHUNK == 0
-        )
-        self.batch = (
-            weight.view(height, width, hidden // POS_EMB_CHUNK, POS_EMB_CHUNK)
-            .permute(2, 3, 0, 1)
-            .contiguous(memory_format=torch.channels_last)
-            if batched
-            else None
-        )
+    The reference permutes the contiguous (H, W, C) weight to (1, C, H, W), which is channels-last, so torch takes its
+    channels-last kernel, which runs on one thread. The batch gets the same kernel and the same per-element arithmetic,
+    but torch spreads it over its threads."""
+    height, width, hidden = weight.shape
+    if not weight.is_contiguous() or weight.dtype not in (torch.float32, torch.bfloat16) or hidden % POS_EMB_CHUNK:
+        return None
+    chunks = weight.view(height, width, hidden // POS_EMB_CHUNK, POS_EMB_CHUNK).permute(2, 3, 0, 1)
+    return chunks.contiguous(memory_format=torch.channels_last)
 
-    def window_rows(self, t: int, h: int, w: int) -> torch.Tensor:
-        """(t*h*w, hidden) float32, rows in window order: `to_window_order(grid_pos_embeds(config, weight, t, h, w))`.
-        Each window's rows of one frame plus each frame's time embedding, for t > 1."""
-        rows = self._frame_rows(h, w)
-        if t == 1:
-            return rows
-        kh, kw = self.config.merge_kernel_size
-        hidden = rows.shape[-1]
-        out = torch.empty(h * w * t, hidden, dtype=torch.float32)
-        torch.add(
-            rows.view(-1, 1, kh * kw, hidden),
-            self.time[:t].view(1, t, 1, hidden),
-            out=out.view(-1, t, kh * kw, hidden),
-        )
+
+def pos_embed_window_rows(config: MoonViTConfig, weight: torch.Tensor, t: int, h: int, w: int) -> torch.Tensor:
+    """(t*h*w, hidden) float32, `tests.host_prep.grid_pos_embeds` in window order: each window's rows of one frame,
+    plus each frame's time embedding for t > 1."""
+    rows = _frame_window_rows(config, weight, h, w)
+    if t == 1:
+        return rows
+    kh, kw = config.merge_kernel_size
+    hidden = rows.shape[-1]
+    out = torch.empty(h * w * t, hidden, dtype=torch.float32)
+    torch.add(
+        rows.view(-1, 1, kh * kw, hidden),
+        time_embeds(hidden, config.pos_emb_time)[:t].view(1, t, 1, hidden),
+        out=out.view(-1, t, kh * kw, hidden),
+    )
+    return out
+
+
+def _frame_window_rows(config: MoonViTConfig, weight: torch.Tensor, h: int, w: int) -> torch.Tensor:
+    """(h*w, hidden) float32: `pos_embeds` of one frame in window order."""
+    hidden = weight.shape[-1]
+    kh, kw = config.merge_kernel_size
+    out = torch.empty(h * w, hidden, dtype=torch.float32)
+    windows = out.view(h // kh, w // kw, kh, kw, hidden)
+    mode = config.pos_emb_interpolation_mode
+    # A grid of the table's own size is not interpolated.
+    batch = None if (h, w) == tuple(weight.shape[:-1]) else channel_chunks(weight)
+    if batch is None:
+        windows.copy_(_window_view(pos_embeds(weight, h, w, mode), h, w, config.merge_kernel_size))
         return out
-
-    def _frame_rows(self, h: int, w: int) -> torch.Tensor:
-        """(h*w, hidden) float32, rows in window order: `to_window_order(pos_embeds(weight, h, w, mode))`."""
-        config = self.config
-        hidden = self.weight.shape[-1]
-        kh, kw = config.merge_kernel_size
-        out = torch.empty(h * w, hidden, dtype=torch.float32)
-        windows = out.view(h // kh, w // kw, kh, kw, hidden)
-        mode = config.pos_emb_interpolation_mode
-        if self.batch is None or (h, w) == tuple(self.weight.shape[:-1]):
-            windows.copy_(_window_view(pos_embeds(self.weight, h, w, mode), h, w, config.merge_kernel_size))
-            return out
-        chunks = F.interpolate(self.batch, size=(h, w), mode=mode)  # (C / chunk, chunk, h, w), channels-last
-        k = hidden // POS_EMB_CHUNK
-        # Memory (chunk index, y, x, channel) -> (window row, window col, row in window, col in window, chunk, channel)
-        by_pixel = chunks.permute(0, 2, 3, 1).view(k, h // kh, kh, w // kw, kw, POS_EMB_CHUNK)
-        windows.view(h // kh, w // kw, kh, kw, k, POS_EMB_CHUNK).copy_(by_pixel.permute(1, 3, 2, 4, 0, 5))
-        return out
+    chunks = F.interpolate(batch, size=(h, w), mode=mode)  # (C / chunk, chunk, h, w), channels-last
+    k = hidden // POS_EMB_CHUNK
+    # Memory (chunk index, y, x, channel) -> (window row, window col, row in window, col in window, chunk, channel)
+    by_pixel = chunks.permute(0, 2, 3, 1).view(k, h // kh, kh, w // kw, kw, POS_EMB_CHUNK)
+    windows.view(h // kh, w // kw, kh, kw, k, POS_EMB_CHUNK).copy_(by_pixel.permute(1, 3, 2, 4, 0, 5))
+    return out
 
 
 @functools.cache

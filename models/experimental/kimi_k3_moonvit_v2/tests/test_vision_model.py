@@ -42,7 +42,7 @@ from models.experimental.kimi_k3_moonvit_v2.tests.grids import (
     ATTENTION_GRIDS,
     MODEL_SMALL_IMAGE_GRIDS,
     MODEL_VIDEO_GRIDS,
-    bucket_grid,
+    alternating_grids,
     grid_id,
 )
 from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import BUCKETS
@@ -90,16 +90,7 @@ def test_vision_model_small_image(mesh_device, config, reference, grid):
     check_vision_model(mesh_device, config, reference, grid)
 
 
-# The cases of `test_replay_alternates_buckets`: in each, one grid per bucket (`grids.BUCKET_GRIDS`), of different
-# frame counts. Over the cases, each bucket gets every frame count it serves.
-ALTERNATING_GRIDS = [
-    [
-        bucket_grid(bucket, "large", bucket.frame_counts[(case + i) % len(bucket.frame_counts)])[0]
-        for i, bucket in enumerate(BUCKETS)
-    ]
-    for case in range(max(len(bucket.frame_counts) for bucket in BUCKETS))
-]
-# The buckets it replays, by index: every bucket follows every bucket, itself included.
+# The buckets `test_replay_alternates_buckets` replays, by index: every bucket follows every bucket, itself included.
 ALTERNATING_TURNS = [index for pair in itertools.product(range(len(BUCKETS)), repeat=2) for index in pair]
 
 
@@ -111,7 +102,7 @@ def test_replay_alternates_buckets(mesh_device, config, reference):
     """
     tt = build_model(mesh_device, config, reference)
     cases = []
-    for grids in ALTERNATING_GRIDS:
+    for grids in alternating_grids():
         case = []
         for bucket_config, (t, h, w) in zip(BUCKETS, grids, strict=True):
             pixels, grid_thws = random_patches(config, [(t, h, w)], seed=t)

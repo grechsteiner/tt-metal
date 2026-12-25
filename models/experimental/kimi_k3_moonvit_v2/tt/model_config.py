@@ -23,6 +23,7 @@ from .bucket_config import (
     LONG_BUCKET_LENGTH,
     MERGE_KERNEL_SIZE,
     ONE_DEVICE_MAX_PATCHES,
+    TILE_SIZE,
     BucketConfig,
     check_bucket_split,
 )
@@ -92,7 +93,7 @@ class MoonViTConfig:
         which zero-fills tile padding, so 588 works as long as that holds and nothing on device
         produces the patch rows. Drop it once that is guaranteed and tested.
         """
-        return -(-self.patch_dim // 32) * 32
+        return -(-self.patch_dim // TILE_SIZE) * TILE_SIZE
 
     @property
     def merge_area(self) -> int:

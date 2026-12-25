@@ -69,29 +69,18 @@ class TT_Vision_Attention(Module):
             memory_config=ttnn.L1_MEMORY_CONFIG,
             **kwargs,
         )
-        # Built on the first forward: they read the device, and construction stays device-free
-        # (test_module.py builds the tree on a stand-in device).
-        self._sdpa_compute_kernel_config = None
-        self._ccl_core_grid_offset: ttnn.CoreCoord | None = None
-        # By (Q chunk size, K chunk size): each bucket has its own.
-        self._program_configs: dict[tuple[int, int], ttnn.SDPAProgramConfig] = {}
 
-    def _sdpa_grid(self, q_chunk_size: int, k_chunk_size: int) -> tuple[ttnn.SDPAProgramConfig, ttnn.CoreCoord]:
+    def _sdpa_grid(self, op_configs: OpConfigs) -> tuple[ttnn.SDPAProgramConfig, ttnn.CoreCoord]:
         """The SDPA program config on every worker column but the last, and the offset of that last
         column, where the K/V all-gather runs."""
         grid = self.mesh_device.compute_with_storage_grid_size()
-        if self._sdpa_compute_kernel_config is None:
-            self._sdpa_compute_kernel_config = sdpa_kernel_config(self.mesh_device)
-            self._ccl_core_grid_offset = ttnn.CoreCoord(grid.x - 1, 0)
-        key = (q_chunk_size, k_chunk_size)
-        if key not in self._program_configs:
-            self._program_configs[key] = ttnn.SDPAProgramConfig(
-                compute_with_storage_grid_size=(grid.x - 1, grid.y),
-                q_chunk_size=q_chunk_size,
-                k_chunk_size=k_chunk_size,
-                exp_approx_mode=True,
-            )
-        return self._program_configs[key], self._ccl_core_grid_offset
+        program_config = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=(grid.x - 1, grid.y),
+            q_chunk_size=op_configs.q_chunk_size,
+            k_chunk_size=op_configs.k_chunk_size,
+            exp_approx_mode=True,
+        )
+        return program_config, ttnn.CoreCoord(grid.x - 1, 0)
 
     def forward(self, x: ttnn.Tensor, rope: RopeTensors, logical_n: ttnn.Tensor, op_configs: OpConfigs) -> ttnn.Tensor:
         """[1, 1, rows, hidden_size] -> the same shape, fp32 in L1; rows are this device's shard of the padded,
@@ -153,7 +142,7 @@ class TT_Vision_Attention(Module):
         """Non-causal attention of the local Q rows over the whole ring's K and V, padding masked."""
         ccl = self.parallel.ccl
         sp_axis = self.parallel.sp_axis
-        program_config, ccl_core_grid_offset = self._sdpa_grid(op_configs.q_chunk_size, op_configs.k_chunk_size)
+        program_config, ccl_core_grid_offset = self._sdpa_grid(op_configs)
         k_buffer, v_buffer = ccl.ring_attention_buffers(self.ccl_slot, k.shape, 2, sp_axis)
         out, _, _ = ttnn.transformer.ring_joint_scaled_dot_product_attention(
             q,
@@ -165,7 +154,7 @@ class TT_Vision_Attention(Module):
             logical_n=logical_n,
             program_config=program_config,
             scale=self.scale,
-            compute_kernel_config=self._sdpa_compute_kernel_config,
+            compute_kernel_config=sdpa_kernel_config(self.mesh_device),
             dim=2,
             multi_device_global_semaphore=ccl.ring_attention_semaphores(self.ccl_slot),
             num_links=ccl.num_links,

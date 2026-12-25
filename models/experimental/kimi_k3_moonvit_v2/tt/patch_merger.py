@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import ttnn
 
+from .bucket_config import TILE_SIZE
 from .model_config import MoonViTConfig
 from .module import Module
 
@@ -42,8 +43,10 @@ class TT_Patch_Merger(Module):
         group = self.config.merge_area * frames
         if not 1 <= frames <= self.config.pos_emb_time:
             raise ValueError(f"frames={frames}: a grid has 1 to {self.config.pos_emb_time}")
-        if rows % (group * 32):
-            raise ValueError(f"{rows} rows per device do not merge into 32-row tiles of {frames}-frame windows")
+        if rows % (group * TILE_SIZE):
+            raise ValueError(
+                f"{rows} rows per device do not merge into {TILE_SIZE}-row tiles of {frames}-frame windows"
+            )
         width = self.config.merged_dim
         merged_rows = rows // group
         row_major = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)

@@ -35,6 +35,7 @@ from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import (
     LONG_BUCKET_LENGTH,
     RING_SIZE,
     SHORT_BUCKET_LENGTH,
+    TILE_SIZE,
     BucketConfig,
     bucket_length_multiple,
     check_buckets,
@@ -122,7 +123,7 @@ def test_bucket_images_are_what_their_names_say(config, bucket, size):
     if size == "max_side":
         assert max(h, w) == config.max_side_patches
     if size == "large":
-        assert chip.start == last_chip and real % 32 and real < chip.share
+        assert chip.start == last_chip and real % TILE_SIZE and real < chip.share
     if size == "small":
         assert chip.start == 0 and real == h * w < chip.share
 
@@ -143,7 +144,7 @@ def test_sampled_rows_of_bucket_images(config, bucket, size):
         assert torch.equal(rows, rows.sort().values), chip
         assert rows[0] == first and rows[-1] == last, chip
     if size == "large":
-        assert (n - (RING_SIZE - 1) * share) % 32
+        assert (n - (RING_SIZE - 1) * share) % TILE_SIZE
 
 
 def test_select_bucket_skips_buckets_that_do_not_serve_the_frame_count(config, expect_error):

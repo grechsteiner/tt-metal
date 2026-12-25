@@ -92,7 +92,7 @@ class Bucket:
         if self._grid == (t, h, w) and self._grid_weight is weight:
             return
         self._grid = None  # until every write below has completed
-        self.pos_emb.write_rows(host_fill.PosEmbedTable(weight, self.config).window_rows(t, h, w))
+        self.pos_emb.write_rows(host_fill.pos_embed_window_rows(self.config, weight, t, h, w))
         self.rope.write(*host_fill.rope_window_rows(self.config, t, h, w))
         self.logical_n.write(torch.tensor(t * h * w, dtype=torch.int64))
         self._grid, self._grid_weight = (t, h, w), weight

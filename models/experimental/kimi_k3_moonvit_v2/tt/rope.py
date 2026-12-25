@@ -22,6 +22,7 @@ import torch
 
 import ttnn
 
+from .bucket_config import TILE_SIZE
 from .device_input import DeviceInput
 from .model_config import MoonViTConfig, VisionParallel
 
@@ -29,9 +30,10 @@ from .model_config import MoonViTConfig, VisionParallel
 def rot_transformation_mat() -> torch.Tensor:
     """[1, 1, 32, 32] tile with `x @ m == tests.host_prep.rotate_pairs(x)` per 32 lanes, the `trans_mat` of
     `rotary_embedding_llama`."""
-    m = torch.zeros(1, 1, 32, 32)
-    m[..., torch.arange(0, 32, 2), torch.arange(1, 32, 2)] = 1
-    m[..., torch.arange(1, 32, 2), torch.arange(0, 32, 2)] = -1
+    m = torch.zeros(1, 1, TILE_SIZE, TILE_SIZE)
+    even, odd = torch.arange(0, TILE_SIZE, 2), torch.arange(1, TILE_SIZE, 2)
+    m[..., even, odd] = 1
+    m[..., odd, even] = -1
     return m
 
 
@@ -50,7 +52,7 @@ class TT_Rope:
         table_shape = (1, 1, padded_length, config.head_dim)
         self.cos = DeviceInput(table_shape, mesh_device=mesh_device, sp_axis=parallel.sp_axis)
         self.sin = DeviceInput(table_shape, mesh_device=mesh_device, sp_axis=parallel.sp_axis)
-        self.trans_mat = DeviceInput((1, 1, 32, 32), mesh_device=mesh_device, sp_axis=None)
+        self.trans_mat = DeviceInput((1, 1, TILE_SIZE, TILE_SIZE), mesh_device=mesh_device, sp_axis=None)
 
     def write(self, cos: torch.Tensor, sin: torch.Tensor) -> RopeTensors:
         """Fill the first rows of the tables from cos/sin [n, head_dim], n up to the table length: whole tables from

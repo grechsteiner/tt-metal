@@ -170,7 +170,7 @@ def layer_forward(mesh_device, config, reference, saved, image_grid, layer, *, t
 
     h, w = image_grid
     bucket = select_bucket(config, 1, h, w)
-    x = saved("patch_embed" if layer == 0 else goldens.block_file(layer - 1)[:-3])
+    x = saved("patch_embed" if layer == 0 else goldens.block_name(layer - 1))
     tt_rope = TT_Rope(config, padded_length=bucket.padded_length, mesh_device=mesh_device, parallel=parallel)
     rope = tt_rope.write(*host_prep.rope_tables(config, 1, h, w, bucket.padded_length))
     x_window = host_prep.to_window_order(x, 1, h, w, config.merge_kernel_size)
@@ -193,7 +193,7 @@ def layer_forward(mesh_device, config, reference, saved, image_grid, layer, *, t
 
 def check_layer(saved, out, config, parallel, image_grid, layer, label=""):
     check_quality(
-        saved(goldens.block_file(layer)[:-3]),
+        saved(goldens.block_name(layer)),
         out,
         LAYER_PCC,
         LAYER_RELATIVE_RMSE,

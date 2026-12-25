@@ -28,7 +28,7 @@ from models.experimental.kimi_k3_moonvit_v2.tests.grids import (
     HOST_PREP_IMAGES_AND_VIDEOS,
     HOST_PREP_VIDEOS,
 )
-from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import select_bucket
+from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import TILE_SIZE, select_bucket
 from models.experimental.kimi_k3_moonvit_v2.tt.rope import rot_transformation_mat
 
 
@@ -101,7 +101,7 @@ def test_rope_cos_sin_matches_complex_rope(config, grid):
 def test_rotate_pairs_is_the_device_trans_mat(config):
     trans_mat = rot_transformation_mat()[0, 0]  # one 32x32 tile, applied per tile of head_dim
     x = random_tensor(5, config.head_dim, dtype=torch.float32)
-    tiled = (x.unflatten(-1, (-1, 32)) @ trans_mat).flatten(-2)
+    tiled = (x.unflatten(-1, (-1, TILE_SIZE)) @ trans_mat).flatten(-2)
     torch.testing.assert_close(host_prep.rotate_pairs(x), tiled)
 
 
@@ -191,15 +191,15 @@ def test_host_fill_matches_prepare_host_inputs(config, fill_weight, grid):
         from_values = torch.zeros(n, config.padded_patch_dim, dtype=dtype)
         host_fill.patch_values_into(from_values, pixel_values, 1, h, w, config)
         assert torch.equal(from_values, want), f"patch_values_into, {dtype}"
-    pos = host_fill.PosEmbedTable(fill_weight, config).window_rows(1, h, w)
+    pos = host_fill.pos_embed_window_rows(config, fill_weight, 1, h, w)
     assert torch.equal(pos, expected["pos_emb"][:n])
     # The checkpoint loads bf16: it must take the batched path too, with the same values.
     bf16 = fill_weight.to(torch.bfloat16)
-    table = host_fill.PosEmbedTable(bf16, config)
     want = host_prep.to_window_order(
         host_fill.pos_embeds(bf16, h, w, config.pos_emb_interpolation_mode), 1, h, w, config.merge_kernel_size
     )
-    assert table.batch is not None and torch.equal(table.window_rows(1, h, w), want.float())
+    assert host_fill.channel_chunks(bf16) is not None
+    assert torch.equal(host_fill.pos_embed_window_rows(config, bf16, 1, h, w), want.float())
     cos, sin = host_fill.rope_window_rows(config, 1, h, w)
     assert torch.equal(cos, expected["cos"][:n]) and torch.equal(sin, expected["sin"][:n])
 
@@ -219,8 +219,8 @@ def test_host_fill_matches_prepare_host_inputs_for_video(config, fill_weight, gr
             from_values = torch.zeros(n, config.padded_patch_dim, dtype=dtype)
             host_fill.patch_values_into(from_values, pixel_values, t, h, w, config)
             assert torch.equal(from_values, expected["patches"][:n].to(dtype)), f"patch_values_into, {dtype}"
-        table = host_fill.PosEmbedTable(weight, config)
-        assert torch.equal(table.window_rows(t, h, w), expected["pos_emb"][:n].float()), weight.dtype
+        pos = host_fill.pos_embed_window_rows(config, weight, t, h, w)
+        assert torch.equal(pos, expected["pos_emb"][:n].float()), weight.dtype
     cos, sin = host_fill.rope_window_rows(config, t, h, w)
     assert torch.equal(cos, expected["cos"][:n]) and torch.equal(sin, expected["sin"][:n])
 
@@ -243,12 +243,11 @@ def test_normalized_patches_into_for_video(config, grid):
         assert torch.equal(rows, expected[:n].to(dtype)), dtype
 
 
-def test_pos_embed_table_falls_back_for_other_weights(config):
+def test_pos_embed_window_rows_falls_back_for_other_weights(config):
     """A weight the batched interpolation cannot take (non-contiguous here) goes through pos_embeds itself."""
     weight = torch.randn(config.hidden_size, 64, 64).permute(1, 2, 0)
-    table = host_fill.PosEmbedTable(weight, config)
-    assert table.batch is None
+    assert host_fill.channel_chunks(weight) is None
     expected = host_prep.to_window_order(
         host_fill.pos_embeds(weight, 6, 20, config.pos_emb_interpolation_mode), 1, 6, 20, config.merge_kernel_size
     )
-    assert torch.equal(table.window_rows(1, 6, 20), expected)
+    assert torch.equal(host_fill.pos_embed_window_rows(config, weight, 1, 6, 20), expected)

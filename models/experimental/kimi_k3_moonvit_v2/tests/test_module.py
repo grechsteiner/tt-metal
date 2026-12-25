@@ -254,8 +254,6 @@ def test_each_bucket_keeps_its_own_inputs(host_parameters, host_inputs, config, 
     check_host_values(longest, host_prep.prepare_host_inputs(config, pos_emb_weight, *small, longest.padded_length))
     with expect_error(ValueError, "does not fit the bucket of 1536 rows"):
         tt.prepare_inputs(*large, short)
-    with expect_error(ValueError, "no bucket of 2048 rows"):
-        tt.bucket(2048)
 
 
 @SYNTHETIC
