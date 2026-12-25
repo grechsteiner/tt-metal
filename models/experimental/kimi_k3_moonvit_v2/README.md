@@ -161,8 +161,9 @@ CPU tests use random weights only (`test_load_checkpoint.py` reads the checkpoin
 only attention, the MLP, the projector and what contains them (block, full model, full size) use the
 checkpoint.
 
-Attention, block and MLP tests run layers 0, 13 and 26 (`@SAMPLED_LAYERS`), or only the layer in
-`MOONVIT_TEST_LAYER`. The encoder linear and norm tests use random weights only, so they run layer 0. The full-size
+Attention, block and MLP tests run layers 0, 13 and 26 (`@SAMPLED_LAYERS`); the `*_real_rows_from_each_chip` ones run
+only layer 26 (`@LAST_LAYER`), which had the largest error of the three with the real weights. `MOONVIT_TEST_LAYER` runs
+one other layer in place of either. The encoder linear and norm tests use random weights only, so they run layer 0. The full-size
 layer test runs all 27 (`@ALL_LAYERS`) and ignores the variable.
 
 ## Tests

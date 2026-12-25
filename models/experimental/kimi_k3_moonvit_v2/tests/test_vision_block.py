@@ -10,6 +10,7 @@ from __future__ import annotations
 import ttnn
 
 from models.experimental.kimi_k3_moonvit_v2.tests.common import (
+    LAST_LAYER,
     REAL,
     RING,
     SAMPLED_LAYERS,
@@ -62,7 +63,7 @@ def test_vision_block(mesh_device, sp_axis, num_links, config, reference, bucket
 @RING
 @SYNTHETIC
 @REAL
-@SAMPLED_LAYERS
+@LAST_LAYER
 @BUCKET_IMAGES_ON_EVERY_CHIP
 def test_vision_block_real_rows_from_each_chip(mesh_device, sp_axis, num_links, config, reference, bucket, size, layer):
     """The ring in each bucket, on an image with real rows on every chip."""

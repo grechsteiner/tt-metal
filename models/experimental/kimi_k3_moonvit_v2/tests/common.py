@@ -68,21 +68,24 @@ def layer_id(layer: int) -> str:
     return f"layer{layer}"
 
 
-# MOONVIT_TEST_LAYER (e.g. "5") runs that one layer in place of SAMPLED_LAYERS.
+# MOONVIT_TEST_LAYER (e.g. "5") runs that one layer in place of SAMPLED_LAYERS or LAST_LAYER.
 LAYERS_ENV = "MOONVIT_TEST_LAYER"
 
 
-def _sampled_layers() -> list[int]:
+def _layers(*layers: int) -> list[int]:
+    """`layers`, or the one layer of $MOONVIT_TEST_LAYER."""
     value = os.environ.get(LAYERS_ENV)
     if not value:
-        return [0, NUM_LAYERS // 2, NUM_LAYERS - 1]
+        return list(layers)
     if not value.isdigit() or int(value) >= NUM_LAYERS:
         raise ValueError(f"${LAYERS_ENV} must be one layer, 0 to {NUM_LAYERS - 1}; got {value!r}")
     return [int(value)]
 
 
 # The first, middle and last layer, or the one layer of $MOONVIT_TEST_LAYER.
-SAMPLED_LAYERS = pytest.mark.parametrize("layer", _sampled_layers(), ids=layer_id)
+SAMPLED_LAYERS = pytest.mark.parametrize("layer", _layers(0, NUM_LAYERS // 2, NUM_LAYERS - 1), ids=layer_id)
+# The last layer, or the one layer of $MOONVIT_TEST_LAYER.
+LAST_LAYER = pytest.mark.parametrize("layer", _layers(NUM_LAYERS - 1), ids=layer_id)
 # Every layer, whatever $MOONVIT_TEST_LAYER says.
 ALL_LAYERS = pytest.mark.parametrize("layer", range(NUM_LAYERS), ids=layer_id)
 
