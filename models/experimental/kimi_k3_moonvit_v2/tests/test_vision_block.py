@@ -10,21 +10,24 @@ from __future__ import annotations
 import ttnn
 
 from models.experimental.kimi_k3_moonvit_v2.tests.common import (
-    ATTENTION_GRIDS,
     REAL,
-    REAL_ROWS_FROM_EACH_CHIP_ASSERTED_GRIDS,
     RING,
     SAMPLED_LAYERS,
     SYNTHETIC,
     check_ring_layer,
-    padding_layout_grid,
+)
+from models.experimental.kimi_k3_moonvit_v2.tests.grids import (
+    ATTENTION_GRIDS,
+    BUCKET_IMAGES_ON_EVERY_CHIP,
+    EACH_BUCKET,
+    bucket_grid,
 )
 from models.experimental.kimi_k3_moonvit_v2.tt.vision_block import TT_Vision_Block
 
-RELATIVE_RMSE = 0.012
+RELATIVE_RMSE = 0.006
 
 
-def check_vision_block(mesh_device, sp_axis, num_links, config, reference, layer, grid, **kwargs) -> None:
+def check_vision_block(mesh_device, sp_axis, num_links, config, reference, layer, bucket, grid, **kwargs) -> None:
     check_ring_layer(
         mesh_device,
         sp_axis,
@@ -32,6 +35,7 @@ def check_vision_block(mesh_device, sp_axis, num_links, config, reference, layer
         config,
         reference,
         layer,
+        bucket,
         grid,
         tt_class=TT_Vision_Block,
         reference_call=lambda block, x, cu_seqlens, max_seqlen, rope: block(
@@ -47,18 +51,21 @@ def check_vision_block(mesh_device, sp_axis, num_links, config, reference, layer
 @SYNTHETIC
 @REAL
 @SAMPLED_LAYERS
+@EACH_BUCKET
 @ATTENTION_GRIDS
-def test_vision_block(mesh_device, sp_axis, num_links, config, reference, grid, layer):
-    check_vision_block(mesh_device, sp_axis, num_links, config, reference, layer, grid, real_rows_from_each_chip=False)
+def test_vision_block(mesh_device, sp_axis, num_links, config, reference, bucket, grid, layer):
+    check_vision_block(
+        mesh_device, sp_axis, num_links, config, reference, layer, bucket, grid, real_rows_from_each_chip=False
+    )
 
 
 @RING
 @SYNTHETIC
 @REAL
 @SAMPLED_LAYERS
-@REAL_ROWS_FROM_EACH_CHIP_ASSERTED_GRIDS
-def test_vision_block_real_rows_from_each_chip(mesh_device, sp_axis, num_links, config, reference, size, layer):
-    """The ring at the production padded length (`max_patches`), on an image with real rows on every chip."""
+@BUCKET_IMAGES_ON_EVERY_CHIP
+def test_vision_block_real_rows_from_each_chip(mesh_device, sp_axis, num_links, config, reference, bucket, size, layer):
+    """The ring in each bucket, on an image with real rows on every chip."""
     check_vision_block(
         mesh_device,
         sp_axis,
@@ -66,6 +73,7 @@ def test_vision_block_real_rows_from_each_chip(mesh_device, sp_axis, num_links, 
         config,
         reference,
         layer,
-        padding_layout_grid(size),
+        bucket,
+        bucket_grid(bucket, size),
         real_rows_from_each_chip=True,
     )

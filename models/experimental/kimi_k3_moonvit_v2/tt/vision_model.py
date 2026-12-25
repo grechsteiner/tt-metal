@@ -149,11 +149,11 @@ class TT_MoonViT_Vision_Model(Module):
         self.config = config
         self.mesh_device = mesh_device
         self.parallel = resolve_parallel(mesh_device, sequence_parallel, ccl, config)
-        ckc = compute_kernel_config(mesh_device)
+        kernel_config = compute_kernel_config(mesh_device)
         self.vision_tower = TT_MoonViT_Vision_Tower(
-            config, mesh_device=mesh_device, parallel=self.parallel, compute_kernel_config=ckc
+            config, mesh_device=mesh_device, parallel=self.parallel, compute_kernel_config=kernel_config
         )
-        self.mm_projector = TT_Projector(config, mesh_device=mesh_device, compute_kernel_config=ckc)
+        self.mm_projector = TT_Projector(config, mesh_device=mesh_device, compute_kernel_config=kernel_config)
         # Shortest first. Each has its own inputs, op configs and traces; the weights above are shared.
         self.buckets = tuple(
             Bucket(bucket_config, config, mesh_device=mesh_device, parallel=self.parallel)

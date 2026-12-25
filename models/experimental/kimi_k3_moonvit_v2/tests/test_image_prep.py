@@ -21,6 +21,7 @@ from models.experimental.kimi_k3_moonvit_v2.reference.media_utils import navit_r
 from models.experimental.kimi_k3_moonvit_v2.tt import host_prep, image_prep
 from models.experimental.kimi_k3_moonvit_v2.tt.video_prep import frame_config
 from models.experimental.kimi_k3_moonvit_v2.tt.model_config import (
+    ALL_FRAME_COUNTS,
     IN_PATCH_LIMIT,
     IN_PATCH_LIMIT_EACH_FRAME,
     IN_PATCH_LIMIT_VIDEO,
@@ -30,8 +31,9 @@ from models.experimental.kimi_k3_moonvit_v2.tt.model_config import (
     MAX_CHUNK_PATCHES,
     MAX_FRAME_PATCHES,
     MAX_PROCESSOR_PATCHES,
-    RING_ROW_MULTIPLE,
     TEMPORAL_MERGE_KERNEL_SIZE,
+    bucket_length_multiple,
+    select_bucket,
 )
 
 PREPROCESSOR_CONFIG = Path(__file__).parents[1] / "reference" / "preprocessor_config.json"
@@ -140,8 +142,8 @@ def test_resize_plan_matches_hf(config, media_proc_cfg, limit):
 
 def test_max_patches_holds_the_largest_grid(config):
     """The default `max_patches` holds the largest grid HF makes for any image size and the largest video
-    chunk (`temporal_merge_kernel_size` frames of the largest frame grid), with the least padding
-    `resolve_parallel` and ring attention allow (`RING_ROW_MULTIPLE`)."""
+    chunk (`temporal_merge_kernel_size` frames of the largest frame grid), and the longest bucket
+    is that long, with the least padding a bucket for every frame count allows (`bucket_length_multiple`)."""
     plan = image_prep.resize_plan(1889, 7377, config)
     assert plan.grid_h * plan.grid_w == MAX_PROCESSOR_PATCHES
     assert all(h * w <= MAX_PROCESSOR_PATCHES for h, w in KNOWN_GRIDS.values())
@@ -149,8 +151,10 @@ def test_max_patches_holds_the_largest_grid(config):
     assert frame.grid_h * frame.grid_w == MAX_FRAME_PATCHES
     assert all(h * w <= MAX_FRAME_PATCHES for h, w in KNOWN_FRAME_GRIDS.values())
     assert MAX_CHUNK_PATCHES > MAX_PROCESSOR_PATCHES
-    assert config.max_patches % RING_ROW_MULTIPLE == 0
-    assert 0 <= config.max_patches - MAX_CHUNK_PATCHES < RING_ROW_MULTIPLE
+    multiple = bucket_length_multiple(ALL_FRAME_COUNTS)
+    assert config.max_patches % multiple == 0
+    assert 0 <= config.max_patches - MAX_CHUNK_PATCHES < multiple
+    assert max(bucket.padded_length for bucket in config.buckets) == config.max_patches
 
 
 @pytest.mark.parametrize("size, grid", [((6000, 4000), "210x316"), ((3590, 3590), "258x258")], ids=["area", "padding"])
@@ -358,7 +362,8 @@ def test_preprocessor_defaults(config, media_proc_cfg):
 def test_prepare_host_inputs_from_image(config):
     pixel_values, grid_thws = image_prep.image_to_patches(random_image(35, 35), config)
     pos_emb_weight = torch.randn(64, 64, config.hidden_size)  # the checkpoint's 64x64 position table
-    inputs = host_prep.prepare_host_inputs(config, pos_emb_weight, pixel_values, grid_thws)
+    padded_length = select_bucket(config, 1, 4, 4).padded_length
+    inputs = host_prep.prepare_host_inputs(config, pos_emb_weight, pixel_values, grid_thws, padded_length)
     n = inputs["logical_n"]
     assert n == 16
 
