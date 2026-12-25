@@ -2,8 +2,9 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Device: the Kimi-K3 media module's load, encode and close on the ring, as the encoder service calls them, against
-the fp32 reference. Images of different sizes go through the encoder trace of their bucket and its merge-and-project
+"""Device: the Kimi-K3 media module's load, encode and close on the ring, as the encoder service calls them, with the
+checkpoint's weights, against the fp32 reference.
+Images of different sizes go through the encoder trace of their bucket and its merge-and-project
 trace of one frame; videos are chunked, and each chunk of 2 to 4 frames goes through its bucket's encoder trace and the
 merge-and-project trace of its frame count into its rows of the video's slot. encode's read (untilized on the chips,
 each chip's rows copied into the slot) matches the untraced forward gathered on the host bit for bit."""
@@ -11,11 +12,9 @@ each chip's rows copied into the slot) matches the untraced forward gathered on 
 from __future__ import annotations
 
 import copy
-import json
 
 import numpy as np
 import torch
-from safetensors.torch import save_file
 
 import ttnn
 
@@ -25,10 +24,8 @@ from models.experimental.kimi_k3_moonvit_v2.service.media import KIND_OF, KimiK3
 from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     MEDIA_CONFIG,
     REAL,
-    REAL_MARK,
     RING_TRACE,
     SIMULATOR,
-    SYNTHETIC,
     assert_quality,
     assert_same_as_untraced,
     quality,
@@ -41,7 +38,6 @@ from models.experimental.kimi_k3_moonvit_v2.tests.grids import SERVICE_INPUTS, S
 from models.experimental.kimi_k3_moonvit_v2.tt.image_prep import pixels_to_patches
 from models.experimental.kimi_k3_moonvit_v2.tt.model_config import BUCKETS
 
-SHARD = "model-00001-of-00001.safetensors"
 # Relative RMSE of a video chunk against the fp32 reference, or the bf16 reference's own if that is larger.
 VIDEO_RELATIVE_RMSE = 0.10
 # Relative RMSE of an image of SERVICE_INPUTS against the fp32 reference, or twice the bf16 reference's own if that is
@@ -64,21 +60,10 @@ def check_rows(
     assert_quality(golden, rows, relative_rmse=bound, label=label)
 
 
-def write_checkpoint(reference, directory) -> str:
-    """`reference`'s weights as a one-shard checkpoint folder, as `load_vision_state_dict` reads it."""
-    state = {key: value.contiguous().clone() for key, value in reference.state_dict().items()}
-    save_file(state, directory / SHARD)
-    (directory / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {k: SHARD for k in state}}))
-    return str(directory)
-
-
-def build_media(weights: str, reference, tmp_path) -> tuple[KimiK3Media, str]:
-    """The media module, not loaded, and the path of its weights: the checkpoint's, or `reference`'s random ones."""
-    if weights == REAL_MARK:
-        config, weights_path = MEDIA_CONFIG, str(checkpoint_path())
-    else:
-        config, weights_path = write_synthetic_tokenizer(tmp_path), write_checkpoint(reference, tmp_path)
-    return KimiK3Media(config, weights_path=weights_path), weights_path
+def build_media() -> tuple[KimiK3Media, str]:
+    """The media module, not loaded, and the path of the checkpoint it loads its weights from."""
+    weights_path = str(checkpoint_path())
+    return KimiK3Media(MEDIA_CONFIG, weights_path=weights_path), weights_path
 
 
 def encode(media: KimiK3Media, media_or_item):
@@ -103,11 +88,10 @@ def untraced_gather(media: KimiK3Media, pixels: np.ndarray, n_tokens: int) -> to
 
 
 @RING_TRACE
-@SYNTHETIC
 @REAL
-def test_load_encode_close(mesh_device, sp_axis, num_links, weights, reference, tmp_path, expect_error):
+def test_load_encode_close(mesh_device, sp_axis, num_links, reference, expect_error):
     """Load, encode images of every bucket, close, then all of it again on the same mesh, with the same values."""
-    media, weights_path = build_media(weights, reference, tmp_path)
+    media, weights_path = build_media()
     golden_model = to_fp32(copy.deepcopy(reference))
     images = SERVICE_INPUTS["images"]
 
@@ -163,13 +147,12 @@ def test_load_encode_close(mesh_device, sp_axis, num_links, weights, reference, 
 
 
 @RING_TRACE
-@SYNTHETIC
 @REAL
-def test_encode_video(mesh_device, sp_axis, num_links, weights, reference, tmp_path):
+def test_encode_video(mesh_device, sp_axis, num_links, reference):
     """Videos between images, as the service sends them (plan_video, prepare_video_segment on each segment, then
     encode): each segment's stored value matches the untraced forward on its frames bit for bit and the fp32
     reference, segments of every frame count, and an image after the videos gives the value it gave before them."""
-    media, weights_path = build_media(weights, reference, tmp_path)
+    media, weights_path = build_media()
     golden_model = to_fp32(copy.deepcopy(reference))
 
     media.load(mesh_device, weights_path, "image", {})

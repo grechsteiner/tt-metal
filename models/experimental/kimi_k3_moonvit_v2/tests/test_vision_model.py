@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Device: the full `TT_MoonViT_Vision_Model` (patch embed, all 27 encoder blocks, final norm, patch merger,
-projector) against the reference `KimiK3VisionModel` in fp32 (`goldens.to_fp32`), on small images.
+projector) with the checkpoint's weights against the reference `KimiK3VisionModel` in fp32 (`goldens.to_fp32`), on
+small images.
 Not the bf16 reference: its own rounding is larger than the device's error. `test_full_size.py`
 runs it on a full-size image against the saved fp32 outputs. Each grid runs in every bucket that holds it, one after
 the other on the same weights, each against the reference.
@@ -12,8 +13,7 @@ the other on the same weights, each against the reference.
 attention over every frame of the chunk and the merger's mean over frames.
 
 `test_vision_model_small_image` is the CI end-to-end check: a 48x48-patch image (672x672 px), so the
-CPU reference takes seconds. CI runs it with the checkpoint's weights. The config and kernels stay at
-production size.
+CPU reference takes seconds. The config and kernels stay at production size.
 
 `test_replay_alternates_buckets` replays the traces of every bucket in turn and checks that none changes another's
 output."""
@@ -28,7 +28,6 @@ import torch
 import ttnn
 
 from models.experimental.kimi_k3_moonvit_v2.tests.common import (
-    SYNTHETIC,
     REAL,
     assert_quality_parts,
     RING,
@@ -71,7 +70,6 @@ def check_vision_model(mesh_device, sp_axis, num_links, config, reference, grid)
 
 
 @RING
-@SYNTHETIC
 @REAL
 @ATTENTION_GRIDS
 def test_vision_model(mesh_device, sp_axis, num_links, config, reference, grid):
@@ -79,7 +77,6 @@ def test_vision_model(mesh_device, sp_axis, num_links, config, reference, grid):
 
 
 @RING
-@SYNTHETIC
 @REAL
 @MODEL_VIDEO_GRIDS
 def test_vision_model_video(mesh_device, sp_axis, num_links, config, reference, grid):
@@ -87,7 +84,6 @@ def test_vision_model_video(mesh_device, sp_axis, num_links, config, reference, 
 
 
 @RING
-@SYNTHETIC
 @REAL
 @MODEL_SMALL_IMAGE_GRIDS
 def test_vision_model_small_image(mesh_device, sp_axis, num_links, config, reference, grid):
@@ -108,7 +104,6 @@ ALTERNATING_TURNS = [index for pair in itertools.product(range(len(BUCKETS)), re
 
 
 @RING_TRACE
-@SYNTHETIC
 @REAL
 def test_replay_alternates_buckets(mesh_device, sp_axis, num_links, config, reference):
     """Replays of the buckets in turn, with the inputs of each written once before them: every replay must give

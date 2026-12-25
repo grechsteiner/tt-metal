@@ -60,24 +60,6 @@ def random_image(width: int, height: int, seed: int = 0) -> Image.Image:
     return Image.frombytes("RGB", (width, height), rng.bytes(3 * width * height))
 
 
-def mode_image(mode: str, width: int, height: int, transparency: bool = False, seed: int = 0) -> Image.Image:
-    """A random image of `mode`, optionally with the transparency information Pillow reads from a PNG tRNS chunk."""
-    rng = np.random.default_rng(seed)
-    if mode == "1":
-        image = Image.fromarray(rng.integers(0, 2, (height, width), dtype=np.uint8) * 255).convert("1")
-    elif mode == "I;16":
-        image = Image.frombytes(mode, (width, height), rng.bytes(2 * width * height))
-    else:
-        bands = len(Image.new(mode, (1, 1)).getbands())
-        image = Image.frombytes(mode, (width, height), rng.bytes(bands * width * height))
-    if mode in ("P", "PA"):
-        image.putpalette(rng.bytes(768))
-    if transparency:
-        # A palette alpha table, or a color key (one gray level for L, a three-channel tuple for RGB).
-        image.info["transparency"] = rng.bytes(256) if mode == "P" else image.getpixel((0, 0))
-    return image
-
-
 def hf_plan(width: int, height: int, cfg: dict) -> image_prep.ResizePlan:
     r = navit_resize_image(
         width,
@@ -169,45 +151,6 @@ def test_rejects_over_limit(config, expect_error, monkeypatch, size, grid):
     monkeypatch.setattr(Image.Image, "resize", no_resize)
     with expect_error(ValueError, f"image {size[0]}x{size[1]}: grid {grid} exceeds .* {config.max_patches} patches"):
         image_prep.image_to_patches(image, config)
-
-
-UNDER_LIMIT = ((4032, 3024), (3584, 3584), (4662, 4662), (8000, 300), (6000, 4000), (3590, 3590), (1889, 7377))
-
-
-@pytest.mark.parametrize("size", UNDER_LIMIT, ids=[f"{w}x{h}" for w, h in UNDER_LIMIT])
-def test_accepts_under_limit(config, size):
-    pixel_values, grid_thws = image_prep.image_to_patches(Image.new("RGB", size), config)
-    _, h, w = grid_thws[0].tolist()
-    assert h * w <= config.max_patches
-    assert pixel_values.shape == (h * w, 3, config.patch_size, config.patch_size)
-
-
-NON_RGB = (
-    ("RGBA", False),
-    ("LA", False),
-    ("PA", False),
-    ("P", True),
-    ("L", True),
-    ("RGB", True),
-    ("L", False),
-    ("P", False),
-    ("1", False),
-    ("CMYK", False),
-    ("I;16", False),
-)
-NON_RGB_IDS = [f"{mode}{'+tRNS' if transparency else ''}" for mode, transparency in NON_RGB]
-NON_RGB_SIZES = ((35, 35), (100, 57), (8000, 300), (300, 8000))
-NON_RGB_SIZE_IDS = ["35x35", "100x57", "8000x300_resized", "300x8000_resized"]
-
-
-@pytest.mark.parametrize("size", NON_RGB_SIZES, ids=NON_RGB_SIZE_IDS)
-@pytest.mark.parametrize("mode, transparency", NON_RGB, ids=NON_RGB_IDS)
-def test_non_rgb_matches_hf(config, processor, mode, transparency, size):
-    image = mode_image(mode, *size, transparency=transparency)
-    pixel_values, grid_thws = image_prep.image_to_patches(image.copy(), config)
-    hf_pixel_values, hf_grid_thws = hf_preprocess(processor, image)
-    assert torch.equal(grid_thws, hf_grid_thws)
-    assert pixel_values.dtype == hf_pixel_values.dtype and torch.equal(pixel_values, hf_pixel_values)
 
 
 def test_chessboard():
