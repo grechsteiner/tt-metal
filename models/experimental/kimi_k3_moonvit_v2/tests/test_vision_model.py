@@ -28,6 +28,7 @@ import torch
 import ttnn
 
 from models.experimental.kimi_k3_moonvit_v2.tests.common import (
+    CI,
     REAL,
     assert_quality_parts,
     RING,
@@ -76,6 +77,7 @@ def test_vision_model(mesh_device, config, reference, grid):
     check_vision_model(mesh_device, config, reference, grid)
 
 
+@CI
 @RING
 @REAL
 @MODEL_VIDEO_GRIDS
@@ -83,6 +85,7 @@ def test_vision_model_video(mesh_device, config, reference, grid):
     check_vision_model(mesh_device, config, reference, grid)
 
 
+@CI
 @RING
 @REAL
 @MODEL_SMALL_IMAGE_GRIDS

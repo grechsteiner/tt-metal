@@ -222,8 +222,9 @@ pytest models/experimental/kimi_k3_moonvit_v2/tests -m simulator
 ```
 
 Ring tests (`ring1x4`) run on row 0 of any system mesh 4 chips wide (LoudBox 2x4, Galaxy 8x4) and skip
-elsewhere. CI (Blaze models prefill, `kimi_k3_moonvit`) runs `-m real -k "real_rows_from_each_chip or
-model_trace_perf or small_image or vision_model_video or encode_video"` on a Galaxy, with the MXFP4 checkpoint on Weka (`KIMI_K3_HF_MODEL`, set in the job);
+elsewhere. CI (Blaze models prefill, `kimi_k3_moonvit`) runs the tests marked `@CI`, with real weights only
+(`-m "ci and real"` on the `tests` folder), on a Galaxy with the MXFP4 checkpoint on Weka (`KIMI_K3_HF_MODEL`, set in
+the job). To add a test to CI, mark it `@CI`.
 `test_vision_model_small_image` runs the full model on a 48x48-patch
 image against an fp32 CPU reference computed in the test; `test_model_trace_perf` (real weights only) loads and traces
 the model once, times an image and a 4-frame video chunk in every bucket (`PERF_CASES`), and asserts each time is within

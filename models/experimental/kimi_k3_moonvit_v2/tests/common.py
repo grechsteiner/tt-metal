@@ -49,6 +49,10 @@ WEIGHTS = [SYNTHETIC_MARK, REAL_MARK]
 SYNTHETIC = getattr(pytest.mark, SYNTHETIC_MARK)
 REAL = getattr(pytest.mark, REAL_MARK)
 
+# The tests CI runs, with real weights only (`-m "ci and real"`).
+CI_MARK = "ci"
+CI = getattr(pytest.mark, CI_MARK)
+
 # Layers, for tests that take `layer`. Independent of the weights.
 NUM_LAYERS = MoonViTConfig().num_hidden_layers
 

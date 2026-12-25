@@ -22,6 +22,7 @@ from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import checkpoi
 from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
 from models.experimental.kimi_k3_moonvit_v2.service.media import KIND_OF, KimiK3Media
 from models.experimental.kimi_k3_moonvit_v2.tests.common import (
+    CI,
     REAL,
     RING_TRACE,
     SIMULATOR,
@@ -148,6 +149,7 @@ def test_load_encode_close(mesh_device, reference, expect_error):
         media.encode([item], [memoryview(bytearray(media.stored_nbytes(item)))])
 
 
+@CI
 @RING_TRACE
 @REAL
 def test_encode_video(mesh_device, reference):

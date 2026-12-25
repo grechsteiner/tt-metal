@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import ttnn
 
-from models.experimental.kimi_k3_moonvit_v2.tests.common import REAL, RING, SAMPLED_LAYERS, SYNTHETIC
+from models.experimental.kimi_k3_moonvit_v2.tests.common import CI, REAL, RING, SAMPLED_LAYERS, SYNTHETIC
 from models.experimental.kimi_k3_moonvit_v2.tests.ring_layer import check_ring_layer
 from models.experimental.kimi_k3_moonvit_v2.tests.grids import (
     ATTENTION_GRIDS,
@@ -50,6 +50,7 @@ def test_vision_block(mesh_device, config, reference, bucket, grid, layer):
     check_vision_block(mesh_device, config, reference, layer, bucket, grid, real_rows_from_each_chip=False)
 
 
+@CI
 @RING
 @SYNTHETIC
 @REAL

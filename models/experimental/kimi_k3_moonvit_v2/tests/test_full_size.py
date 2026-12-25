@@ -41,6 +41,7 @@ import ttnn
 from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import checkpoint_path
 from models.experimental.kimi_k3_moonvit_v2.tests import goldens
 from models.experimental.kimi_k3_moonvit_v2.tests.common import (
+    CI,
     GALAXY_SHAPE,
     LOUDBOX_SHAPE,
     ModelTraces,
@@ -396,6 +397,7 @@ def test_full_size_model_trace(mesh_device, config, reference, saved, image_grid
         )
 
 
+@CI
 @RING_TRACE
 @REAL
 def test_model_trace_perf(mesh_device, config, reference):

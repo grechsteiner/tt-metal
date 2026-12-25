@@ -749,7 +749,8 @@
   # Attention and block: sampled rows from each ring chip vs an fp32 CPU reference.
   # Full model: a 48x48-patch image and video chunks of 2 to 4 frames, one on two chips, vs an fp32 CPU reference.
   # Media module: videos between images through prepare and encode.
-  # Perf: traced full model on the largest grid, time only.
+  # Perf: traced full model on an image and a video chunk in every bucket, time only.
+  # The tests carry the `ci` mark (`CI` in the folder's common.py).
   # Real weights from the MXFP4 checkpoint, the only K3 checkpoint on Weka with the vision weights.
   # The tests skip without it, so the job checks for it first.
   fabric_profile: torus_xy
@@ -760,12 +761,8 @@
       export KIMI_K3_HF_MODEL=/mnt/weka/model-weights/llm/moonshotai/Kimi-K3-mxfp4-2496450e
       test -f "$KIMI_K3_HF_MODEL/model.safetensors.index.json" || { echo "::error::no Kimi-K3 checkpoint at $KIMI_K3_HF_MODEL"; exit 1; }
       python3 -m pytest \
-        models/experimental/kimi_k3_moonvit_v2/tests/test_vision_attention.py \
-        models/experimental/kimi_k3_moonvit_v2/tests/test_vision_block.py \
-        models/experimental/kimi_k3_moonvit_v2/tests/test_full_size.py \
-        models/experimental/kimi_k3_moonvit_v2/tests/test_vision_model.py \
-        models/experimental/kimi_k3_moonvit_v2/tests/test_media_encoder.py \
-        -m real -k "real_rows_from_each_chip or model_trace_perf or small_image or vision_model_video or encode_video" -vvv --tb=short
+        models/experimental/kimi_k3_moonvit_v2/tests \
+        -m "ci and real" -vvv --tb=short
     '
   test_type: kimi_k3_moonvit
   test_tags: [kimi_k3, accuracy]
