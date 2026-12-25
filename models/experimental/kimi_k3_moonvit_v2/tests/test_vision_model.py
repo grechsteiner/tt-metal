@@ -35,8 +35,8 @@ from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     RING_TRACE,
     ModelTraces,
     assert_same_as_untraced,
+    build_model,
     random_patches,
-    ring_parallel,
 )
 from models.experimental.kimi_k3_moonvit_v2.tests.goldens import to_fp32
 from models.experimental.kimi_k3_moonvit_v2.tests.grids import (
@@ -47,18 +47,10 @@ from models.experimental.kimi_k3_moonvit_v2.tests.grids import (
     grid_id,
 )
 from models.experimental.kimi_k3_moonvit_v2.tt.model_config import BUCKETS
-from models.experimental.kimi_k3_moonvit_v2.tt.vision_model import TT_MoonViT_Vision_Model
 
 
 PCC = 0.99
 RELATIVE_RMSE = 0.07
-
-
-def build_model(mesh_device, sp_axis, num_links, config, reference) -> TT_MoonViT_Vision_Model:
-    sequence_parallel, ccl = ring_parallel(mesh_device, sp_axis, num_links)
-    tt = TT_MoonViT_Vision_Model(config, mesh_device=mesh_device, sequence_parallel=sequence_parallel, ccl=ccl)
-    tt.load_torch_state_dict(reference.state_dict())
-    return tt
 
 
 def check_vision_model(mesh_device, sp_axis, num_links, config, reference, grid) -> None:

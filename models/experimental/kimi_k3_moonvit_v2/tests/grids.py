@@ -8,7 +8,8 @@
   BUCKET_GRIDS     device: the grids of each bucket
   SHARED_GRIDS     device: small grids that run in every bucket that holds them
   SERVICE_INPUTS   device: the media module's small images and videos, in pixels
-  FULL_SIZE_GRIDS  device: test_full_size.py
+  FULL_SIZE_IMAGES device: test_full_size.py, against saved outputs
+  PERF_CASES       device: the traced model's grids and time limits in each bucket
   SIMULATOR_GRID   device: the `_small` tests, sized for ttsim
   HOST_PREP_GRIDS  CPU: the host prep, which does not depend on the bucket
 
@@ -16,8 +17,11 @@ Shapes that only make sense next to their test (invalid grids, resize examples, 
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import pytest
 
+from models.experimental.kimi_k3_moonvit_v2.tests.common import GALAXY_SHAPE, LOUDBOX_SHAPE
 from models.experimental.kimi_k3_moonvit_v2.tt.model_config import (
     BUCKETS,
     MEDIUM_BUCKET_LENGTH,
@@ -147,18 +151,44 @@ SERVICE_INPUTS = {
 # The frame rate of the videos: every frame is sampled.
 SERVICE_VIDEO_FPS = 8.0
 
-# test_full_size.py, all in the longest bucket (`test_buckets.py`), with real rows on every chip.
-FULL_SIZE_GRIDS = {
-    "256x256": (1, 256, 256),  # 65,536 of the 73,728 padded rows real
-    "510x132": (1, 510, 132),  # 67,320 real rows, the largest grid the processor makes (`MAX_PROCESSOR_PATCHES`)
-    "144x496": (1, 144, 496),  # 71,424 real rows, the patch count of the largest video chunk, as one image
-    "4x496x36": (4, 496, 36),  # the largest video chunk (`MAX_CHUNK_PATCHES`)
+# test_full_size.py: images, (h, w), all in the longest bucket (`test_buckets.py`), with real rows on every chip, each
+# checked against its own saved outputs (`goldens.case_dir`).
+FULL_SIZE_IMAGES = {
+    "256x256": (256, 256),  # 65,536 of the 73,728 padded rows real
+    "510x132": (510, 132),  # 67,320 real rows, the largest grid the processor makes (`MAX_PROCESSOR_PATCHES`)
+    "144x496": (144, 496),  # 71,424 real rows, the patch count of the largest video chunk, as one image
 }
-# The images, (h, w), each checked against its own saved outputs (`goldens.case_dir`).
-FULL_SIZE_IMAGES = {name: (h, w) for name, (t, h, w) in FULL_SIZE_GRIDS.items() if t == 1}
-# `test_full_size_model_trace_perf`: the grids of the largest sequence the model is sized for, each as the service runs
-# it; the video goes through the merge-and-project trace of 4 frames.
-FULL_SIZE_PERF_GRIDS = {"image": FULL_SIZE_GRIDS["144x496"], "video": FULL_SIZE_GRIDS["4x496x36"]}
+
+
+class PerfCase(NamedTuple):
+    """A grid `test_model_trace_perf` times, and the (lower, upper) limits in ms on one traced replay of it, per system
+    mesh, with headroom around the current time so run-to-run noise does not fail it. Falling below the lower limit
+    means the model got faster (or skipped work): check it and tighten both limits. With no limits for the system mesh,
+    the time is only logged."""
+
+    grid: tuple[int, int, int]
+    limits_ms: dict[tuple[int, int], tuple[float, float]]
+
+
+# `test_model_trace_perf`: an image and a 4-frame video chunk of each bucket, {padded length: {name: case}}, with real
+# rows on every chip. A new bucket needs both, and the model must pick that bucket for them (`test_buckets.py`).
+# CI runs that test on `bh_sc1`, the 8 kW (power-capped) Galaxy pool; the ring joint SDPA perf job runs on the 14 kW
+# pool, `bh_sc1_high_power`.
+PERF_CASES = {
+    SHORT_BUCKET_LENGTH: {
+        "image": PerfCase((1, 64, 96), {LOUDBOX_SHAPE: (35, 47)}),
+        "video": PerfCase((4, 32, 46), {LOUDBOX_SHAPE: (37, 49)}),
+    },
+    MEDIUM_BUCKET_LENGTH: {
+        "image": PerfCase((1, 128, 192), {LOUDBOX_SHAPE: (390, 435)}),
+        "video": PerfCase((4, 92, 52), {LOUDBOX_SHAPE: (330, 365)}),
+    },
+    # As many patches as the largest video chunk, and that chunk (`MAX_CHUNK_PATCHES`).
+    RING_MAX_PATCHES: {
+        "image": PerfCase((1, 144, 496), {LOUDBOX_SHAPE: (2830, 3130), GALAXY_SHAPE: (3410, 3770)}),
+        "video": PerfCase((4, 496, 36), {LOUDBOX_SHAPE: (2830, 3130), GALAXY_SHAPE: (3410, 3770)}),
+    },
+}
 
 # The `_small` tests (`common.SIMULATOR`), in a test bucket of their own: 120 rows, all in the first chip's quarter (128
 # rows), so the real rows end inside a tile, padding after them.

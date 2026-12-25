@@ -49,6 +49,7 @@ must be multiples of 32, and their buffers must fit in a core's L1: with K chunk
 
 To add a bucket, add a `BucketConfig` to `BUCKETS`, with its own full set of op configs: there are no defaults.
 Then add its test grids to `BUCKET_GRIDS` in `tests/grids.py`, the one table the per-bucket tests use.
+Also add its two perf grids, with their time limits, to `PERF_CASES` there.
 
 `ModelTraces` (`tt/trace.py`) allocates and captures all of them together, in an order that keeps a replay of one from
 writing over what another needs; the output of a replay must be read before the next one. All traces share the trace region, `TRACE_REGION_SIZE`.
@@ -75,6 +76,10 @@ Two other choices were made for speed:
   of all at small images, and its outputs were unchanged.
 - **Merger reshape** (`tt/patch_merger.py`): on row-major rows, which was faster on one chip at the production shape than
   a reshape of the tiled tensor.
+
+The LoudBox time limits in `PERF_CASES` (`tests/grids.py`) are set around the average of three separate runs with real
+weights: about 5% either side in the two longer buckets, and about 15% in the shortest, because a small image's time
+differed by that much between two days. The two shorter buckets have no Galaxy limits: they have not been timed there.
 
 ## Structure
 
@@ -220,10 +225,10 @@ Ring tests (`ring1x4`) run on row 0 of any system mesh 4 chips wide (LoudBox 2x4
 elsewhere. CI (Blaze models prefill, `kimi_k3_moonvit`) runs `-m real -k "real_rows_from_each_chip or
 model_trace_perf or small_image or vision_model_video or encode_video"` on a Galaxy, with the MXFP4 checkpoint on Weka (`KIMI_K3_HF_MODEL`, set in the job);
 `test_vision_model_small_image` runs the full model on a 48x48-patch
-image against an fp32 CPU reference computed in the test; `test_full_size_model_trace_perf` (random or real weights) asserts the traced model's
-time is within the system mesh's `MODEL_TRACE_LIMIT_MS` (lower and upper) and checks no output, in two cases: `image`, 144x496 (the largest
-video chunk's patch count, one frame), and `video`, the largest video chunk, 4x496x36, through the 4-frame merge-and-project trace. A case
-with no limits for the system mesh logs its time and skips.
+image against an fp32 CPU reference computed in the test; `test_model_trace_perf` (real weights only) loads and traces
+the model once, times an image and a 4-frame video chunk in every bucket (`PERF_CASES`), and asserts each time is within
+the case's limits for the system mesh (lower and upper). It checks no output. A grid with no limits for
+the system mesh only logs its time.
 CI runs it on `bh_sc1`, the 8 kW (power-capped) Galaxy pool.
 Row-wise tests run on one P150 (`p150`) standing in for one ring chip: it runs that chip's
 quarter of the padded sequence (`MeshRows`), 1,536, 6,144 or 18,432 rows.
@@ -247,7 +252,8 @@ Input shapes, all in `tests/grids.py`:
 | `ATTENTION_GRIDS` | Attention, block, full model | The `attention_block_model` group of `SHARED_GRIDS`, 64x64 and 40x100; all real rows on chip 0 of the two longer buckets | As above |
 | `MODEL_SMALL_IMAGE_GRIDS`, `MODEL_VIDEO_GRIDS` | Full model | The `model_small_image` group, 48x48, and the `model_video` group, 2x24x24, 3x16x20, 4x24x24 and 4x70x68 | As above |
 | `SERVICE_INPUTS` | Media module | Small images and videos in pixels, in the 6,144 bucket | Every row |
-| `FULL_SIZE_GRIDS` | `test_full_size.py` | 256x256, 510x132, 144x496 and 4x496x36, in the 73,728 bucket | Saved outputs, see below; the perf test checks time only |
+| `FULL_SIZE_IMAGES` | `test_full_size.py` | 256x256, 510x132 and 144x496, in the 73,728 bucket | Saved outputs, see below |
+| `PERF_CASES` | `test_model_trace_perf` | With their time limits: an image and a 4-frame video chunk per bucket (6,144 / 24,576 / 73,728): 64x96 / 128x192 / 144x496 and 4x32x46 / 4x92x52 / 4x496x36 | None, time only |
 | `SIMULATOR_GRID` | `_small` tests | 6x20 in a test bucket of 512 rows (128 per chip) | Every row |
 | `HOST_PREP_GRIDS` | CPU tests of the host prep | By frame count; not tied to a bucket | Every row |
 

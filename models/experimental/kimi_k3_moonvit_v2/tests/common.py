@@ -50,6 +50,7 @@ from models.experimental.kimi_k3_moonvit_v2.tt.rope import TT_Rope
 from models.experimental.kimi_k3_moonvit_v2.tt.trace import TRACE_REGION_SIZE
 from models.experimental.kimi_k3_moonvit_v2.tt.trace import ModelTraces as _ModelTraces
 from models.experimental.kimi_k3_moonvit_v2.tt.trace import Trace as _Trace
+from models.experimental.kimi_k3_moonvit_v2.tt.vision_model import TT_MoonViT_Vision_Model
 
 # Weights. A test that builds `reference` carries one or both of these marks,
 # and conftest.py runs it once per mark: SYNTHETIC with random weights, REAL with the checkpoint at
@@ -155,6 +156,7 @@ def assert_quality_parts(
 # links along the 4-long axis) it is the first row: `mesh_device` in conftest.py opens all 8 chips and
 # hands the test that row. On a Galaxy (8x4) it opens all 32 and does the same.
 LOUDBOX_SHAPE = (2, RING_SIZE)
+GALAXY_SHAPE = (8, RING_SIZE)
 RING_FABRIC = {"fabric_config": RING_FABRIC_CONFIG, "fabric_router_config": ring_fabric_router_config()}
 
 
@@ -216,6 +218,14 @@ def ring_parallel(mesh_device, sp_axis: int, num_links: int) -> tuple[ParallelFa
     """The ring's `(sequence_parallel, ccl)` for `resolve_parallel`."""
     sp_factor = tuple(mesh_device.shape)[sp_axis]
     return ParallelFactor(sp_factor, sp_axis), TT_CCL(mesh_device, num_links=num_links, topology=ttnn.Topology.Ring)
+
+
+def build_model(mesh_device, sp_axis, num_links, config, reference) -> TT_MoonViT_Vision_Model:
+    """The full model on the ring, with `reference`'s weights."""
+    sequence_parallel, ccl = ring_parallel(mesh_device, sp_axis, num_links)
+    tt = TT_MoonViT_Vision_Model(config, mesh_device=mesh_device, sequence_parallel=sequence_parallel, ccl=ccl)
+    tt.load_torch_state_dict(reference.state_dict())
+    return tt
 
 
 def quality(golden: torch.Tensor, actual: torch.Tensor) -> dict[str, float]:
@@ -432,7 +442,7 @@ def time_executions(
     """Milliseconds per `execute()` (which enqueues trace replays without waiting) on the current inputs: `warmup`
     untimed, then `iterations` back to back with one wait for the device at the end, so that wait is spread over all
     of them (as the CCL perf tests time their traces). Nothing is written or read in between. Logged and returned;
-    `test_full_size_model_trace_perf` asserts on the returned time."""
+    `test_model_trace_perf` asserts on the returned time."""
     for _ in range(warmup):
         execute()
     ttnn.synchronize_device(mesh_device)

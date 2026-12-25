@@ -4,8 +4,7 @@
 
 """Device, the 4-chip ring (one LoudBox row): full-size encoder layers, each on its own, the full 27-layer
 encoder and the full model against reference outputs saved by `goldens.py`, real weights. Also
-`test_full_size_model_trace_perf`, random or real weights, which asserts the traced model's time on the largest image
-and video sequences (`FULL_SIZE_PERF_GRIDS`) and checks no output.
+`test_model_trace_perf`, which asserts the traced model's time in every bucket (`PERF_CASES`) and checks no output.
 
 The images are `grids.FULL_SIZE_IMAGES`, each with its own saved outputs.
 
@@ -14,7 +13,7 @@ rounding is larger than the device's error in deeper layers. The CPU reference i
 length, so it is not recomputed here: generate it once per size with
 `python -m models.experimental.kimi_k3_moonvit_v2.tests.goldens --grid <H>x<W>`.
 The tests that check outputs skip when `$MOONVIT_GOLDEN_DIR` is unset, or the saved outputs or the
-checkpoint are missing; `test_full_size_model_trace_perf` needs no saved outputs.
+checkpoint are missing; `test_model_trace_perf` needs only the checkpoint.
 
 Every chip holds real rows (18,432 on chips 0-2; on chip 3, 10,240 at 256x256, 12,024 at 510x132 and
 16,128 at 144x496),
@@ -23,9 +22,9 @@ it) are checked on their own; a wrong chip cannot hide behind three right ones.
 
 The other `_trace` variants are the traced perf tests: they capture the same forward in a trace, check its
 first replay (it must equal the untraced run exactly and pass the same checks), then time back-to-back
-replays on the saved input. The encoder and model ones, and `test_full_size_model_trace_perf`, trace the model as
+replays on the saved input. The encoder and model ones, and `test_model_trace_perf`, trace the model as
 the service does (`ModelTraces`: the encoder trace, then the merge-and-project trace of the grid's frame count, one
-frame except for the perf test's video case). The layer one runs
+frame except for the videos of `test_model_trace_perf`). The layer one runs
 TRACE_LAYER only, twice per replay, so that back-to-back replays alternate CCL slots (`layer_forward(twice=True)`).
 """
 
@@ -42,26 +41,27 @@ import ttnn
 from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import checkpoint_path
 from models.experimental.kimi_k3_moonvit_v2.tests import goldens
 from models.experimental.kimi_k3_moonvit_v2.tests.common import (
+    GALAXY_SHAPE,
     LOUDBOX_SHAPE,
     ModelTraces,
     REAL,
-    RING_SIZE,
-    SYNTHETIC,
     ALL_LAYERS,
     RING,
     RING_TRACE,
     Trace,
     assert_quality_parts,
     assert_same_as_untraced,
+    build_model,
     logical_length_tensor,
     random_patches,
     ring_parallel,
     sp_gather,
     sp_shard,
 )
-from models.experimental.kimi_k3_moonvit_v2.tests.grids import FULL_SIZE_IMAGES, FULL_SIZE_PERF_GRIDS
+from models.experimental.kimi_k3_moonvit_v2.tests.grids import FULL_SIZE_IMAGES, PERF_CASES
 from models.experimental.kimi_k3_moonvit_v2.tt import host_prep
 from models.experimental.kimi_k3_moonvit_v2.tt.model_config import (
+    BUCKETS,
     compute_kernel_config,
     resolve_parallel,
     select_bucket,
@@ -69,7 +69,7 @@ from models.experimental.kimi_k3_moonvit_v2.tt.model_config import (
 from models.experimental.kimi_k3_moonvit_v2.tt.patch_embed import TT_Patch_Embed
 from models.experimental.kimi_k3_moonvit_v2.tt.rope import TT_Rope
 from models.experimental.kimi_k3_moonvit_v2.tt.vision_block import TT_Vision_Block
-from models.experimental.kimi_k3_moonvit_v2.tt.vision_model import TT_MoonViT_Encoder, TT_MoonViT_Vision_Model
+from models.experimental.kimi_k3_moonvit_v2.tt.vision_model import TT_MoonViT_Encoder
 
 SEED = 0
 TRACE_LAYER = 0
@@ -80,17 +80,6 @@ LAYER_RELATIVE_RMSE = 0.03
 ENCODER_PCC = 0.99
 ENCODER_RELATIVE_RMSE = 0.15
 MODEL_RELATIVE_RMSE = 0.17
-# `test_full_size_model_trace_perf`: per case of FULL_SIZE_PERF_GRIDS and system mesh, the (lower, upper) limits on one
-# traced replay of the model there, with headroom around the current time so run-to-run noise does not fail it. Falling
-# below the lower limit means the model got faster (or skipped work): check it and tighten both limits. A case with no
-# limits for the system mesh logs its time and skips.
-# CI runs this test on `bh_sc1`, the 8 kW (power-capped) Galaxy pool; the ring joint SDPA perf job runs on the
-# 14 kW pool, `bh_sc1_high_power`.
-GALAXY_SHAPE = (8, RING_SIZE)
-MODEL_TRACE_LIMIT_MS = {
-    "image": {LOUDBOX_SHAPE: (2830, 3130), GALAXY_SHAPE: (3410, 3770)},
-    "video": {LOUDBOX_SHAPE: (2830, 3130), GALAXY_SHAPE: (3410, 3770)},
-}
 
 
 @pytest.fixture(params=list(FULL_SIZE_IMAGES.values()), ids=list(FULL_SIZE_IMAGES))
@@ -340,14 +329,10 @@ def test_full_size_encoder_trace(mesh_device, sp_axis, num_links, config, refere
         )
 
 
-def model_inputs(mesh_device, sp_axis, num_links, config, reference, image_grid, frames: int = 1):
-    """`(model, pixels, grid_thws)`: the full model with `reference`'s weights (the checkpoint's, or random
-    ones for the perf test), and the pixels `goldens.py` used (one frame; `frames` > 1 for the perf test's video
-    chunk)."""
-    sequence_parallel, ccl = ring_parallel(mesh_device, sp_axis, num_links)
-    tt = TT_MoonViT_Vision_Model(config, mesh_device=mesh_device, sequence_parallel=sequence_parallel, ccl=ccl)
-    tt.load_torch_state_dict(reference.state_dict())
-    pixels, grid_thws = random_patches(config, [(frames, *image_grid)], SEED)
+def model_inputs(mesh_device, sp_axis, num_links, config, reference, image_grid):
+    """`(model, pixels, grid_thws)`: the full model with the checkpoint's weights, and the pixels `goldens.py` used."""
+    tt = build_model(mesh_device, sp_axis, num_links, config, reference)
+    pixels, grid_thws = random_patches(config, [(1, *image_grid)], SEED)
     return tt, pixels, grid_thws
 
 
@@ -420,30 +405,29 @@ def test_full_size_model_trace(mesh_device, sp_axis, num_links, config, referenc
 
 
 @RING_TRACE
-@SYNTHETIC
 @REAL
-@pytest.mark.parametrize("case", list(FULL_SIZE_PERF_GRIDS))
-def test_full_size_model_trace_perf(mesh_device, sp_axis, num_links, config, reference, case):
-    """`test_full_size_model_trace` on FULL_SIZE_PERF_GRIDS[case], for time only: no saved outputs, no output checks.
-    Asserts the time per replay (the encoder trace, then the merge-and-project trace of the grid's frame count, as
-    the service replays them) is within the system mesh's MODEL_TRACE_LIMIT_MS[case]; with no limits there, logs it
-    and skips."""
+def test_model_trace_perf(mesh_device, sp_axis, num_links, config, reference):
+    """The full model traced as the service traces it, timed in every bucket on its PERF_CASES. For time only: no saved
+    outputs, no output checks. Asserts each time per replay (the encoder trace, then the merge-and-project trace of the
+    grid's frame count) is within the case's limits for the system mesh; one with no limits there is only logged.
+    Every grid is timed before any failure is raised."""
     system_shape = tuple(ttnn._ttnn.multi_device.SystemMeshDescriptor().shape())
     if system_shape not in (LOUDBOX_SHAPE, GALAXY_SHAPE):
         pytest.skip(f"no time limit for system mesh {system_shape}")
-    t, h, w = FULL_SIZE_PERF_GRIDS[case]
-    tt, pixels, grid_thws = model_inputs(mesh_device, sp_axis, num_links, config, reference, (h, w), frames=t)
-    bucket, frames = tt.prepare_inputs(pixels, grid_thws)
-
-    # ModelTraces runs the model untraced first: compiles the programs and allocates the ring attention buffers.
+    tt = build_model(mesh_device, sp_axis, num_links, config, reference)
+    failures = []
     with ModelTraces(tt) as traces:
-        milliseconds = traces.time_replays(
-            f"full-size {case} {t}x{h}x{w} model ({config.num_hidden_layers} layers, merger, projector)", bucket, frames
-        )
-    limits = MODEL_TRACE_LIMIT_MS[case].get(system_shape)
-    if limits is None:
-        pytest.skip(f"no {case} time limit for system mesh {system_shape}: {milliseconds:.1f} ms per traced replay")
-    lower_limit_ms, upper_limit_ms = limits
-    assert (
-        lower_limit_ms <= milliseconds <= upper_limit_ms
-    ), f"{milliseconds:.1f} ms per traced replay outside [{lower_limit_ms}, {upper_limit_ms}] ms on {system_shape}"
+        for bucket_config in BUCKETS:
+            padded_length = bucket_config.padded_length
+            for name, case in PERF_CASES[padded_length].items():
+                t, h, w = case.grid
+                bucket, frames = tt.prepare_inputs(*random_patches(config, [(t, h, w)], SEED))
+                assert bucket.padded_length == padded_length
+                label = f"model in {padded_length} rows, {name} {t}x{h}x{w}"
+                milliseconds = traces.time_replays(label, bucket, frames)
+                limits = case.limits_ms.get(system_shape)
+                if limits is None:
+                    logger.warning(f"{label}: no time limit for system mesh {system_shape}")
+                elif not limits[0] <= milliseconds <= limits[1]:
+                    failures.append(f"{label}: {milliseconds:.1f} ms per traced replay outside {limits} ms")
+    assert not failures, f"on {system_shape}: {failures}"

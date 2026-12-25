@@ -19,7 +19,8 @@ from models.experimental.kimi_k3_moonvit_v2.tests.grids import (
     BUCKET_IMAGES,
     BUCKET_IMAGES_ON_EVERY_CHIP,
     EACH_BUCKET,
-    FULL_SIZE_GRIDS,
+    FULL_SIZE_IMAGES,
+    PERF_CASES,
     SERVICE_INPUTS,
     SERVICE_VIDEO_FPS,
     bucket_grid,
@@ -93,9 +94,17 @@ def test_service_inputs_go_to_the_short_bucket(config):
         assert select_bucket(config, *grid).padded_length == SHORT_BUCKET_LENGTH, grid
 
 
-def test_full_size_grids_go_to_the_longest_bucket(config):
-    for name, grid in FULL_SIZE_GRIDS.items():
-        assert select_bucket(config, *grid).padded_length == RING_MAX_PATCHES, name
+def test_full_size_images_go_to_the_longest_bucket(config):
+    for name, (h, w) in FULL_SIZE_IMAGES.items():
+        assert select_bucket(config, 1, h, w).padded_length == RING_MAX_PATCHES, name
+
+
+@EACH_BUCKET
+def test_perf_cases_are_routed_to_their_bucket(config, bucket):
+    cases = PERF_CASES[bucket.padded_length]
+    assert set(cases) == {"image", "video"}
+    for name, case in cases.items():
+        assert select_bucket(config, *case.grid) == bucket, name
 
 
 @BUCKET_IMAGES
