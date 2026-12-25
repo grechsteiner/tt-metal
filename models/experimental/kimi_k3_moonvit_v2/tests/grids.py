@@ -22,10 +22,10 @@ from typing import NamedTuple
 import pytest
 
 from models.experimental.kimi_k3_moonvit_v2.tests.common import GALAXY_SHAPE, LOUDBOX_SHAPE
-from models.experimental.kimi_k3_moonvit_v2.tt.model_config import (
+from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import (
     BUCKETS,
     MEDIUM_BUCKET_LENGTH,
-    RING_MAX_PATCHES,
+    LONG_BUCKET_LENGTH,
     SHORT_BUCKET_LENGTH,
     BucketConfig,
 )
@@ -52,7 +52,7 @@ EACH_BUCKET = pytest.mark.parametrize("bucket", BUCKETS, ids=bucket_id)
 
 # The grids of each bucket, by frame count: {padded length: {t: {name: (h, w)}}}. The tests that run bucket by bucket
 # take theirs from here. A new bucket needs a "large" grid for every frame count it serves, and the other names for
-# t = 1. On one P150 a test runs one ring chip's quarter of the grid (`MeshRows`).
+# t = 1. On one P150 a test runs one ring chip's quarter of the grid (`ChipRows`).
 # The model picks this bucket for all but the small ones (`test_buckets.py`).
 #   full:      fills the bucket exactly; real rows on every ring chip, no padding
 #   max_side:  also fills it, with the longest side the processor allows (512); in the longest bucket, a little over the
@@ -75,7 +75,7 @@ BUCKET_GRIDS = {
         3: {"large": (84, 90)},
         4: {"large": (92, 52)},
     },
-    RING_MAX_PATCHES: {
+    LONG_BUCKET_LENGTH: {
         1: {"full": (256, 288), "max_side": (512, 144), "large": (250, 250), "small": (40, 100)},
         2: {"large": (128, 100), "small": (8, 12)},
         3: {"large": (100, 94)},
@@ -114,7 +114,7 @@ BUCKET_IMAGES = _bucket_image_params("full", "max_side", "large", "small")
 BUCKET_PATCH_COUNTS = _bucket_image_params("full", "large", "small")
 BUCKET_VIDEOS = _bucket_video_params()
 # Attention and block tests with real rows on every chip of the ring. The CPU golden at the longest bucket's length is
-# too slow for every query row, so it computes `common.SAMPLED_ROWS_PER_CHIP` query rows of each chip, each against
+# too slow for every query row, so it computes `ring_layer.SAMPLED_ROWS_PER_CHIP` query rows of each chip, each against
 # every key (`goldens.use_sampled_attention`), and each chip's rows are checked on their own.
 BUCKET_IMAGES_ON_EVERY_CHIP = _bucket_image_params("full", "max_side", "large")
 
@@ -184,7 +184,7 @@ PERF_CASES = {
         "video": PerfCase((4, 92, 52), {LOUDBOX_SHAPE: (330, 365)}),
     },
     # As many patches as the largest video chunk, and that chunk (`MAX_CHUNK_PATCHES`).
-    RING_MAX_PATCHES: {
+    LONG_BUCKET_LENGTH: {
         "image": PerfCase((1, 144, 496), {LOUDBOX_SHAPE: (2830, 3130), GALAXY_SHAPE: (3410, 3770)}),
         "video": PerfCase((4, 496, 36), {LOUDBOX_SHAPE: (2830, 3130), GALAXY_SHAPE: (3410, 3770)}),
     },

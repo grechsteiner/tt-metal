@@ -13,10 +13,10 @@ from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     REAL,
     random_tensor,
     assert_quality,
-    device_config,
+    one_chip_config,
     P150,
     SIMULATOR,
-    MeshRows,
+    ChipRows,
 )
 from models.experimental.kimi_k3_moonvit_v2.tests.grids import (
     BUCKET_PATCH_COUNTS,
@@ -30,18 +30,18 @@ from models.experimental.kimi_k3_moonvit_v2.tt.projector import TT_Projector
 RELATIVE_RMSE = 0.01
 
 
-def check_projector(mesh_device, sp_axis, config, reference, bucket, grid) -> None:
+def check_projector(mesh_device, config, reference, bucket, grid) -> None:
     """The merged tokens of `grid`, padded to a quarter of the bucket's length (its length after merging);
-    one chip runs its quarter (`MeshRows`)."""
+    one chip runs its quarter (`ChipRows`)."""
     tt = TT_Projector(
-        device_config(config, sp_axis),
+        one_chip_config(config),
         mesh_device=mesh_device,
         compute_kernel_config=compute_kernel_config(mesh_device),
     )
     tt.load_torch_state_dict(reference.mm_projector.state_dict())
 
     ((_, h, w),) = grid
-    rows = MeshRows(h * w // config.merge_area, bucket.padded_length // config.merge_area, sp_axis)
+    rows = ChipRows(h * w // config.merge_area, bucket.padded_length // config.merge_area)
     x = random_tensor(rows.n, config.merge_area, config.hidden_size)
     with torch.no_grad():
         (golden,) = reference.mm_projector([rows.real_rows(x)])
@@ -54,12 +54,12 @@ def check_projector(mesh_device, sp_axis, config, reference, bucket, grid) -> No
 @SYNTHETIC
 @REAL
 @BUCKET_PATCH_COUNTS
-def test_projector(mesh_device, sp_axis, config, reference, bucket, size):
-    check_projector(mesh_device, sp_axis, config, reference, bucket, bucket_grid(bucket, size))
+def test_projector(mesh_device, config, reference, bucket, size):
+    check_projector(mesh_device, config, reference, bucket, bucket_grid(bucket, size))
 
 
 @SIMULATOR
 @SYNTHETIC
-def test_projector_small(mesh_device, sp_axis, config, reference):
+def test_projector_small(mesh_device, config, reference):
     """Sized for ttsim: one chip's quarter of SIMULATOR_BUCKET."""
-    check_projector(mesh_device, sp_axis, config, reference, SIMULATOR_BUCKET, SIMULATOR_GRID)
+    check_projector(mesh_device, config, reference, SIMULATOR_BUCKET, SIMULATOR_GRID)

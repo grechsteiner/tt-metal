@@ -20,20 +20,16 @@ not replay one trace. The tensor is read on device each call.
 
 The ring attention runs on all but the last column of the worker grid; the last column runs the
 K/V all-gather that feeds it (`ccl_core_grid_offset`, column-major CCL cores). Each bucket has its own Q and
-K chunk sizes (`model_config.OpConfigs`).
+K chunk sizes (`bucket_config.OpConfigs`).
 """
 
 from __future__ import annotations
 
 import ttnn
 
+from .bucket_config import OpConfigs
 from .linear import Linear
-from .model_config import (
-    MoonViTConfig,
-    OpConfigs,
-    VisionParallel,
-    sdpa_kernel_config,
-)
+from .model_config import MoonViTConfig, VisionParallel, sdpa_kernel_config
 from .module import Module
 from .rope import RopeTensors
 

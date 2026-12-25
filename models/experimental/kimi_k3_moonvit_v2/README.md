@@ -20,14 +20,14 @@ is allocated while a ring attention runs. All matmuls accumulate in fp32. The en
 linears (wqkv, wo, fc0, fc1) are HiFi3 with packer L1 accumulation, and ring attention is HiFi3 with
 the approximate exp (`tt/model_config.py`); the norms, patch embed and projector are HiFi4.
 The linears run `ttnn.experimental.minimal_matmul`, except patch embed, which runs `ttnn.linear`
-with a 2D program config (`tt/linear.py`), with block sizes per layer and bucket in `tt/model_config.py`. The
+with a 2D program config (`tt/linear.py`), with block sizes per layer and bucket in `tt/bucket_config.py`. The
 encoder norms, which cast the fp32 residual stream to bf16, and the final norm run
 `ttnn.experimental.dit_fused_distributed_rmsnorm` without a cluster axis (`tt/rms_norm.py`).
 
 ## Buckets
 
 A grid is padded to one of three lengths, or buckets: the shortest that serves its frame count and holds its t\*h\*w
-patches (`tt/model_config.py`: `BUCKETS`, `select_bucket`).
+patches (`tt/bucket_config.py`: `BUCKETS`, `select_bucket`).
 
 | Bucket | Rows per chip | Frame counts | Holds |
 |---|---|---|---|
@@ -98,13 +98,13 @@ from the checkpoint's `tiktoken.model` and `tokenizer_config.json` (`tiktoken`; 
 | `reference/media_utils.py`, `reference/kimi_k3_vision_processing.py`, `reference/preprocessor_config.json` | Upstream's image processor and its config; the golden for `tt/image_prep.py` |
 | `tt/image_prep.py` | PIL image to `(pixel_values, grid_thws)`, matching the HF processor: `resize_image` (resize, black padding to a multiple of 28 px; uint8), then `pixels_to_patches` (normalize, patchify; float32). `image_to_patches` runs both. `resize_array` is `resize_image` for a uint8 array, skipping PIL when no resize is needed |
 | `tt/video_prep.py` | A video's plan to its segments: `plan_video` (frames sampled at up to 8 a second, the per-frame resize, the 655,360-patch budget), `plan_segments` (the sampled frames in fours, each a `KimiK3VideoSegment` with its source frame indices, resized size and start time), `segment_frames` (a segment's decoded frames, each resized as `resize_array` resizes an image, at 16,384 patches, into one grid) and `format_timestamp` (a segment's start time, `hh:mm:ss.fff`). Follows SGLang's Kimi-K3 video path |
-| `tt/host_prep.py` | Device inputs built on the host: patch rows, position embeddings, RoPE cos/sin, window order, padding to the bucket's length. The readable form, checked against the reference |
-| `tt/host_fill.py` | The same inputs, bit for bit, built fast and only for the image's rows: patches from uint8 pixels through a table of the 256 normalized values, the position table interpolated as a batch of channel chunks, RoPE tables as sums of per-axis tables |
-| `tt/model_config.py` | `MoonViTConfig`, the grid check, the buckets (`BucketConfig`, `OpConfigs`, `BUCKETS`, `select_bucket`), `VisionParallel`, the compute kernel config |
+| `tt/host_fill.py` | Device inputs built on the host, fast and only for the image's rows, in window order. The same values, bit for bit, as the readable form in `tests/host_prep.py`: patches from uint8 pixels through a table of the 256 normalized values, the position table interpolated as a batch of channel chunks, RoPE tables as sums of per-axis tables |
+| `tt/model_config.py` | `MoonViTConfig`, the grid check, `VisionParallel`, the compute kernel config |
+| `tt/bucket_config.py` | The buckets: `BucketConfig`, `OpConfigs`, `BUCKETS`, `select_bucket`, and the checks on them |
 | `tt/bucket.py` | `Bucket`: one bucket on device, with its inputs, op configs and traces |
 | `tt/module.py` | `Module`, `ModuleList`, `Parameter`, state-dict loading, `save`/`load`, `load_cached` |
 | `tt/linear.py`, `tt/rms_norm.py` | The leaf layers |
-| `tt/ccl.py` | `ParallelFactor` and `TT_CCL` (links, topology, ring-attention semaphores and buffers), and the ring's fabric config, fabric packet size and link count |
+| `tt/ccl.py` | `ParallelFactor` and `TT_CCL` (links, topology, ring-attention semaphores and buffers), and the ring's mesh axis, fabric config, fabric packet size and link count |
 | `tt/device_input.py` | `DeviceInput`: a per-image input allocated once and rewritten in place, so a trace can replay it. Its host side is a staging buffer in the device's byte layout that a host tensor borrows; a write fills only the new rows, clears the rows the last write left, and copies with no ttnn conversion |
 | `tt/patch_embed.py`, `rope.py`, `vision_attention.py`, `vision_mlp.py`, `vision_block.py` | One TT module per encoder part |
 | `tt/patch_merger.py`, `tt/projector.py` | `TT_Patch_Merger` (no weights) and `TT_Projector` |
@@ -112,7 +112,8 @@ from the checkpoint's `tiktoken.model` and `tokenizer_config.json` (`tiktoken`; 
 | `tt/trace.py` | `Trace`: captures one forward and replays it. `ModelTraces`: the traces of every bucket of the model, as production uses them |
 | `service/media.py` | `KimiK3Media`, the module the encoder service loads: `prepare_image` (the decoded PIL image in its own mode, `resize_image`) and `prepare` (a uint8 RGB array, `resize_array`: the item holds uint8 pixels, and `encode` makes the patches, straight into the device inputs), `expansion` (the image's prompt as HF's processor writes it, `<\|media_begin\|>image WxH<\|media_content\|>`, `n_tokens` = h*w/4 `<\|media_pad\|>`, `<\|media_end\|>`; W and H are the size before the resize; tokenized with Kimi's tokenizer, which the constructor loads once per process from a local checkpoint folder, its `weights_path` argument or else `$KIMI_K3_HF_MODEL`, and never downloads), `stored_nbytes`, and `load` / `encode` / `close`, which run the model on the ring through two traces of the item's bucket, the encoder's (patch embed through the final norm, one per bucket) and a merge-and-project one (merger and projector, one per bucket and frame count t, reading the encoder trace's output), and copy each chip's rows straight into the slot. A video is served a segment at a time: `plan_video(info)` takes the `models/common/video_info.py:VideoInfo` the service measured (frame count, average rate, displayed size) and returns the segments, whose `frame_indices` the service decodes, `prepare_video_segment(frames, segment)` converts and resizes one segment's decoded `av.VideoFrame`s into an item (`K3VideoItem`), `expansion(segment)` is the segment's start time and pads, with `<\|media_begin\|>video WxH<\|media_content\|>` before the first segment's and `<\|media_end\|>` after the last's, and `encode` writes each segment's rows into a stored value of its own under a `video` header. The frontend's slot for a video is `<\|media_content\|>` and for an image `<\|media_pad\|>` (`placeholder_token_ids`); the rows sit on `<\|media_pad\|>` for both (`embedding_token_ids`). The option `stub_embeddings` writes seeded rows with no chip |
 | `service/format.py` | The stored value: a 16-byte `Header` with the media kind, then `n_tokens` x 7168 bf16 rows |
-| `tests/` | Shared helpers (`common.py`, `conftest.py`), the input shapes (`grids.py`), CPU tests, one device test file per part, the full-size tests, and `goldens.py` (their saved reference outputs) |
+| `tests/host_prep.py` | The readable form of the device inputs: patch rows, position embeddings, RoPE cos/sin, window order, padding to the bucket's length. Checked against the reference |
+| `tests/` | Shared helpers (`common.py`, `conftest.py`), those of the attention and block tests (`ring_layer.py`) and of the media module's (`media_helpers.py`), the input shapes (`grids.py`), CPU tests, one device test file per part, the full-size tests, and `goldens.py` (their saved reference outputs) |
 
 For a rolling deployment, update the Kimi prefill readers before enabling video on the encoder/frontend:
 an image-only reader rejects a `video` header. Switch the runner's `PREFILL_MEDIA_MAX_REFS` and the engine's
@@ -230,7 +231,7 @@ the case's limits for the system mesh (lower and upper). It checks no output. A 
 the system mesh only logs its time.
 CI runs it on `bh_sc1`, the 8 kW (power-capped) Galaxy pool.
 Row-wise tests run on one P150 (`p150`) standing in for one ring chip: it runs that chip's
-quarter of the padded sequence (`MeshRows`), 1,536, 6,144 or 18,432 rows.
+quarter of the padded sequence (`ChipRows`), 1,536, 6,144 or 18,432 rows.
 
 Row-wise, attention and block tests run each bucket (ids `6144`, `24576` and `73728`), and `test_vision_model.py` runs
 each grid in every bucket that holds it. Buckets are compared with the reference, not with each other: their outputs can

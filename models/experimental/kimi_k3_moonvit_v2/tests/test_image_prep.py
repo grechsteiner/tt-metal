@@ -18,22 +18,25 @@ from PIL import Image
 
 from models.experimental.kimi_k3_moonvit_v2.reference.kimi_k3_vision_processing import KimiK3VisionProcessor
 from models.experimental.kimi_k3_moonvit_v2.reference.media_utils import navit_resize_image
-from models.experimental.kimi_k3_moonvit_v2.tt import host_prep, image_prep
-from models.experimental.kimi_k3_moonvit_v2.tt.video_prep import frame_config
-from models.experimental.kimi_k3_moonvit_v2.tt.model_config import (
+from models.experimental.kimi_k3_moonvit_v2.tests import host_prep
+from models.experimental.kimi_k3_moonvit_v2.tt import image_prep
+from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import (
     ALL_FRAME_COUNTS,
-    IN_PATCH_LIMIT,
-    IN_PATCH_LIMIT_EACH_FRAME,
-    IN_PATCH_LIMIT_VIDEO,
-    MAX_NUM_FRAMES_EACH_VIDEO,
-    SAMPLE_FPS,
-    TIMESTAMP_MODE,
     MAX_CHUNK_PATCHES,
     MAX_FRAME_PATCHES,
     MAX_PROCESSOR_PATCHES,
     TEMPORAL_MERGE_KERNEL_SIZE,
     bucket_length_multiple,
     select_bucket,
+)
+from models.experimental.kimi_k3_moonvit_v2.tt.model_config import IN_PATCH_LIMIT
+from models.experimental.kimi_k3_moonvit_v2.tt.video_prep import (
+    frame_config,
+    IN_PATCH_LIMIT_EACH_FRAME,
+    IN_PATCH_LIMIT_VIDEO,
+    MAX_NUM_FRAMES_EACH_VIDEO,
+    SAMPLE_FPS,
+    TIMESTAMP_MODE,
 )
 
 PREPROCESSOR_CONFIG = Path(__file__).parents[1] / "reference" / "preprocessor_config.json"
@@ -310,7 +313,7 @@ def test_prepare_host_inputs_from_image(config):
     n = inputs["logical_n"]
     assert n == 16
 
-    raster = host_prep.from_window_order(inputs["patches"][:n], 4, 4, config.merge_kernel_size)
+    raster = host_prep.from_window_order(inputs["patches"][:n], 1, 4, 4, config.merge_kernel_size)
     assert torch.equal(raster, host_prep.patch_rows(config, pixel_values))
     all_pad = [4 * i + j for i in range(4) for j in range(4) if i == 3 or j == 3]
     assert len(all_pad) == 7

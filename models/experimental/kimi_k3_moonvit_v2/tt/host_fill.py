@@ -2,11 +2,11 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""The per-image device inputs of `host_prep.prepare_host_inputs`, built fast, rows in window order, unpadded.
+"""The per-image device inputs of `tests.host_prep.prepare_host_inputs`, built fast, rows in window order, unpadded.
 
-`host_prep` is the readable form, checked against the reference module; these functions produce the same values
-(`tests/test_host_prep.py` compares them bit for bit) for `DeviceInput.write_rows` / `fill_rows`, which pad them in
-place. What makes them fast:
+`tests/host_prep.py` is the readable form, checked against the reference module; these functions produce the same
+values (`tests/test_host_prep.py` compares them bit for bit) for `DeviceInput.write_rows` / `fill_rows`, which pad them
+in place. What makes them fast:
 
   * Only the image's `h*w` rows are built: the padding to the bucket's rows is already zero in the staging buffers.
   * Patches go from uint8 pixels to normalized, window-ordered bf16 rows through a 256-entry table of the
@@ -31,7 +31,6 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .host_prep import pos_embeds, time_embeds
 from .image_prep import IMAGE_MEAN, IMAGE_STD
 from .model_config import MoonViTConfig
 
@@ -58,9 +57,30 @@ def run_split(count: int, elements_each: int, work) -> None:
         future.result()
 
 
+def pos_embeds(weight: torch.Tensor, h: int, w: int, interpolation_mode: str) -> torch.Tensor:
+    """(h*w, hidden): the position table at grid (h, w), as the reference adds it for one still image
+    (`Learnable2DInterpPosEmbDivided_fixed`, `get_rope_shape`)."""
+    if (h, w) == tuple(weight.shape[:-1]):
+        return weight.flatten(end_dim=1)
+    table = weight.permute(2, 0, 1).unsqueeze(0)  # (1, hidden, H, W)
+    return F.interpolate(table, size=(h, w), mode=interpolation_mode).squeeze(0).permute(1, 2, 0).flatten(end_dim=1)
+
+
+def time_embeds(dim: int, num_frames: int) -> torch.Tensor:
+    """(num_frames, dim) float32: the reference's `time_weight` (`get_1d_sincos_pos_embed`), sin of each frame
+    index times the frequencies in the first half, cos in the second. Computed for all `num_frames`
+    (`config.pos_emb_time`) in numpy float32 as the reference does, so a slice of it is the reference's
+    bit for bit. Not in the checkpoint: the reference builds it at init."""
+    omega = np.arange(dim // 2, dtype=np.float32)
+    omega /= dim / 2.0
+    omega = 1.0 / 10000**omega
+    out = np.einsum("m,d->md", np.arange(num_frames, dtype=np.float32), omega)
+    return torch.from_numpy(np.concatenate([np.sin(out), np.cos(out)], axis=1)).float()
+
+
 def _window_view(x: torch.Tensor, h: int, w: int, merge_kernel_size: tuple[int, int]) -> torch.Tensor:
     """x [h*w, ...] in raster order -> view [h/kh, w/kw, kh, kw, ...]: indexed (window row, window col, row in window,
-    col in window), i.e. window order when flattened (`host_prep.window_order`)."""
+    col in window), i.e. window order when flattened (`tests.host_prep.window_order`)."""
     kh, kw = merge_kernel_size
     return x.view(h // kh, kh, w // kw, kw, *x.shape[1:]).transpose(1, 2)
 
@@ -84,8 +104,8 @@ def _as_numpy_bits(x: torch.Tensor) -> np.ndarray:
 def normalized_patches_into(dst: torch.Tensor, pixels: np.ndarray, config: MoonViTConfig) -> None:
     """uint8 pixels [h*p, w*p, 3] (`image_prep.resize_image`), or a video chunk of t such frames [t, h*p, w*p, 3] ->
     dst[:, :patch_dim] (dst [t*h*w, >= patch_dim] of a 2- or 4-byte float dtype): the patches of
-    `image_prep.pixels_to_patches`, flattened as `host_prep.patch_rows`, in window order (each window's patches frame
-    by frame) and cast to dst's dtype, bit for bit."""
+    `image_prep.pixels_to_patches`, flattened as `tests.host_prep.patch_rows`, in window order (each window's patches
+    frame by frame) and cast to dst's dtype, bit for bit."""
     p = config.patch_size
     kh, kw = config.merge_kernel_size
     frames = pixels if pixels.ndim == 4 else pixels[None]
@@ -116,10 +136,10 @@ def normalized_patches_into(dst: torch.Tensor, pixels: np.ndarray, config: MoonV
 
 
 def patch_values_into(
-    dst: torch.Tensor, pixel_values: torch.Tensor, h: int, w: int, config: MoonViTConfig, t: int = 1
+    dst: torch.Tensor, pixel_values: torch.Tensor, t: int, h: int, w: int, config: MoonViTConfig
 ) -> None:
     """`pixel_values` (t*h*w, 3, p, p), t frames one after another, each in raster order -> dst[:, :patch_dim] in
-    window order (`host_prep.window_order`), cast to dst's dtype."""
+    window order (`tests.host_prep.window_order`), cast to dst's dtype."""
     kh, kw = config.merge_kernel_size
     pd = config.patch_dim
     # (frame, window row, row in window, window col, col in window) -> (window row, window col, frame, row, col)
@@ -128,7 +148,7 @@ def patch_values_into(
 
 
 class PosEmbedTable:
-    """`host_prep.grid_pos_embeds` in window order, from the weight's channel chunks interpolated as one batch."""
+    """`tests.host_prep.grid_pos_embeds` in window order, from the weight's channel chunks interpolated as one batch."""
 
     def __init__(self, weight: torch.Tensor, config: MoonViTConfig) -> None:
         self.weight = weight
@@ -150,7 +170,7 @@ class PosEmbedTable:
             else None
         )
 
-    def window_rows(self, h: int, w: int, t: int = 1) -> torch.Tensor:
+    def window_rows(self, t: int, h: int, w: int) -> torch.Tensor:
         """(t*h*w, hidden) float32, rows in window order: `to_window_order(grid_pos_embeds(config, weight, t, h, w))`.
         Each window's rows of one frame plus each frame's time embedding, for t > 1."""
         rows = self._frame_rows(h, w)
@@ -187,8 +207,9 @@ class PosEmbedTable:
 
 @functools.cache
 def _rope_axis_tables(config: MoonViTConfig) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """cos_x, sin_x, cos_y, sin_y [max_side_patches, head_dim] float32: `host_prep.rope_cos_sin`'s lanes for the column
-    (x) or the row (y) at each position, zero in the other axis' lanes, so a row's table is cos_x[x] + cos_y[y]."""
+    """cos_x, sin_x, cos_y, sin_y [max_side_patches, head_dim] float32: `tests.host_prep.rope_cos_sin`'s lanes for the
+    column (x) or the row (y) at each position, zero in the other axis' lanes, so a row's table is cos_x[x] +
+    cos_y[y]."""
     dim = config.head_dim
     # As rope_cos_sin computes them, so the angles are the same float32 products.
     freqs = 1.0 / (config.rope_theta ** (torch.arange(0, dim, 4)[: dim // 4].float() / dim))
@@ -204,8 +225,8 @@ def _rope_axis_tables(config: MoonViTConfig) -> tuple[torch.Tensor, torch.Tensor
     return tuple(tables)
 
 
-def rope_window_rows(config: MoonViTConfig, h: int, w: int, t: int = 1) -> tuple[torch.Tensor, torch.Tensor]:
-    """cos, sin (t*h*w, head_dim) float32 in window order: `host_prep.rope_tables` without the padding.
+def rope_window_rows(config: MoonViTConfig, t: int, h: int, w: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """cos, sin (t*h*w, head_dim) float32 in window order: `tests.host_prep.rope_tables` without the padding.
 
     Window order (window row i, window col j, frame f, row a, col b in the window) puts patch (y, x) =
     (kh*i + a, kw*j + b) of frame f there, and RoPE has no time axis, so each table is a broadcast sum over (i, a)

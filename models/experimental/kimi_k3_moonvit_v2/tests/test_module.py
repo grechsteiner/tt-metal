@@ -20,12 +20,13 @@ import pytest
 import torch
 
 import ttnn
-from models.experimental.kimi_k3_moonvit_v2.tt import host_prep
-from models.experimental.kimi_k3_moonvit_v2.tests.common import SYNTHETIC, device_config, random_patches
+from models.experimental.kimi_k3_moonvit_v2.tests import host_prep
+from models.experimental.kimi_k3_moonvit_v2.tests.common import SYNTHETIC, one_chip_config, random_patches
 from models.experimental.kimi_k3_moonvit_v2.tt import module, vision_block, vision_model
 from models.experimental.kimi_k3_moonvit_v2.tt.device_input import DeviceInput, tiles_view, tilize_into
 from models.experimental.kimi_k3_moonvit_v2.tt.image_prep import pixels_to_patches
-from models.experimental.kimi_k3_moonvit_v2.tt.model_config import BUCKETS, BucketConfig, MoonViTConfig
+from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import BUCKETS, BucketConfig
+from models.experimental.kimi_k3_moonvit_v2.tt.model_config import MoonViTConfig
 from models.experimental.kimi_k3_moonvit_v2.tt.module import LoadingError, Module, Parameter, rename_substate
 
 
@@ -67,7 +68,7 @@ def host_inputs(monkeypatch):
 
 @SYNTHETIC
 def test_vision_model_loads_reference(host_parameters, config, reference):
-    tt = vision_model.TT_MoonViT_Vision_Model(device_config(config, None), mesh_device=host_parameters)
+    tt = vision_model.TT_MoonViT_Vision_Model(one_chip_config(config), mesh_device=host_parameters)
     state = reference.state_dict()
     tt.load_torch_state_dict(state)
     assert tt.is_loaded()
@@ -94,7 +95,7 @@ def test_rejects_missing_and_unexpected_keys(host_parameters, config, reference,
     state = reference.state_dict()
     state.pop("vision_tower.encoder.final_layernorm.weight")
     state["vision_tower.encoder.extra.weight"] = torch.zeros(1)
-    tt = vision_model.TT_MoonViT_Vision_Model(device_config(config, None), mesh_device=host_parameters)
+    tt = vision_model.TT_MoonViT_Vision_Model(one_chip_config(config), mesh_device=host_parameters)
     with expect_error(LoadingError, "final_layernorm"):
         tt.load_torch_state_dict(state)
 
@@ -104,13 +105,13 @@ def test_rejects_missing_pos_emb(host_parameters, config, reference, expect_erro
     """The position table is kept on the host, not as a `Parameter`, so it has its own missing-key check."""
     state = reference.state_dict()
     state.pop("vision_tower.patch_embed.pos_emb.weight")
-    tt = vision_model.TT_MoonViT_Vision_Model(device_config(config, None), mesh_device=host_parameters)
+    tt = vision_model.TT_MoonViT_Vision_Model(one_chip_config(config), mesh_device=host_parameters)
     with expect_error(LoadingError, "pos_emb.weight"):
         tt.load_torch_state_dict(state)
 
 
 def test_prepare_inputs_needs_loaded_weights(host_parameters, config, expect_error):
-    tt = vision_model.TT_MoonViT_Vision_Model(device_config(config, None), mesh_device=host_parameters)
+    tt = vision_model.TT_MoonViT_Vision_Model(one_chip_config(config), mesh_device=host_parameters)
     with expect_error(RuntimeError, "weights not loaded"):
         tt.prepare_inputs(*random_patches(config, [(1, 8, 8)]))
 

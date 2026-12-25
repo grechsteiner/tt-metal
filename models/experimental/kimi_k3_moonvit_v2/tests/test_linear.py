@@ -20,8 +20,8 @@ from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     SYNTHETIC,
     random_tensor,
     assert_quality,
-    device_config,
-    MeshRows,
+    one_chip_config,
+    ChipRows,
     P150,
     SIMULATOR,
     random_patches,
@@ -32,7 +32,7 @@ from models.experimental.kimi_k3_moonvit_v2.tests.grids import (
     SIMULATOR_GRID,
     bucket_grid,
 )
-from models.experimental.kimi_k3_moonvit_v2.tt import host_prep
+from models.experimental.kimi_k3_moonvit_v2.tests import host_prep
 from models.experimental.kimi_k3_moonvit_v2.tt.linear import Linear
 from models.experimental.kimi_k3_moonvit_v2.tt.model_config import compute_kernel_config, resolve_parallel
 from models.experimental.kimi_k3_moonvit_v2.tt.patch_embed import TT_Patch_Embed
@@ -70,7 +70,7 @@ def submodule(module, path: str) -> Linear:
 
 
 def check_linear(
-    mesh_device, tt: Linear, torch_linear, rows: MeshRows, blocks, input_memory_config=ttnn.DRAM_MEMORY_CONFIG
+    mesh_device, tt: Linear, torch_linear, rows: ChipRows, blocks, input_memory_config=ttnn.DRAM_MEMORY_CONFIG
 ) -> None:
     """`tt` is the production module's linear, run with the bucket's `blocks`; its activation, if any, is applied to
     the golden too. `input_memory_config` is where its input sits in the model."""
@@ -91,10 +91,10 @@ def check_linear(
     assert_quality(golden, actual, relative_rmse=RELATIVE_RMSE)
 
 
-def check_encoder_linear(mesh_device, sp_axis, config, reference, paths, bucket, grid) -> None:
-    """A linear of the first block. `grid` is padded to the bucket's length; one chip runs its quarter (`MeshRows`)."""
+def check_encoder_linear(mesh_device, config, reference, paths, bucket, grid) -> None:
+    """A linear of the first block. `grid` is padded to the bucket's length; one chip runs its quarter (`ChipRows`)."""
     reference_path, tt_path, blocks_field = paths
-    tt_config = device_config(config, sp_axis)
+    tt_config = one_chip_config(config)
     block = TT_Vision_Block(
         tt_config,
         mesh_device=mesh_device,
@@ -105,32 +105,32 @@ def check_encoder_linear(mesh_device, sp_axis, config, reference, paths, bucket,
     ((_, h, w),) = grid
     # wqkv and fc0 read their norm's output from L1 (vision_block.py).
     input_memory_config = ttnn.L1_MEMORY_CONFIG if tt_path in L1_INPUT_LINEARS else ttnn.DRAM_MEMORY_CONFIG
-    rows = MeshRows(h * w, bucket.padded_length, sp_axis)
+    rows = ChipRows(h * w, bucket.padded_length)
     blocks = getattr(bucket.op_configs, blocks_field)
     check_linear(mesh_device, submodule(block, tt_path), torch_linear, rows, blocks, input_memory_config)
 
 
-def check_projector_linear(mesh_device, sp_axis, config, reference, paths, bucket, grid) -> None:
+def check_projector_linear(mesh_device, config, reference, paths, bucket, grid) -> None:
     """The merged tokens of `grid`, padded to a quarter of the bucket's length (its length after merging);
-    one chip runs its quarter (`MeshRows`)."""
+    one chip runs its quarter (`ChipRows`)."""
     reference_path, tt_path, blocks_field = paths
     projector = TT_Projector(
-        device_config(config, sp_axis),
+        one_chip_config(config),
         mesh_device=mesh_device,
         compute_kernel_config=compute_kernel_config(mesh_device),
     )
     ((_, h, w),) = grid
-    rows = MeshRows(h * w // config.merge_area, bucket.padded_length // config.merge_area, sp_axis)
+    rows = ChipRows(h * w // config.merge_area, bucket.padded_length // config.merge_area)
     blocks = getattr(bucket.op_configs, blocks_field)
     check_linear(mesh_device, submodule(projector, tt_path), reference.get_submodule(reference_path), rows, blocks)
 
 
-def check_patch_embed_linear(mesh_device, sp_axis, config, reference, bucket, grid) -> None:
+def check_patch_embed_linear(mesh_device, config, reference, bucket, grid) -> None:
     """`patch_embed.proj`, loaded through `TT_Patch_Embed` (conv weight zero-padded to
     `padded_patch_dim`), on zero-padded patch rows, against the reference Conv2d. `grid` is padded to
-    the bucket's length; one chip runs its quarter (`MeshRows`)."""
+    the bucket's length; one chip runs its quarter (`ChipRows`)."""
     tt = TT_Patch_Embed(
-        device_config(config, sp_axis),
+        one_chip_config(config),
         mesh_device=mesh_device,
         compute_kernel_config=compute_kernel_config(mesh_device),
     )
@@ -138,7 +138,7 @@ def check_patch_embed_linear(mesh_device, sp_axis, config, reference, bucket, gr
 
     pixels, _ = random_patches(config, grid)
     pixels = pixels.to(torch.bfloat16)
-    rows = MeshRows(pixels.shape[0], bucket.padded_length, sp_axis)
+    rows = ChipRows(pixels.shape[0], bucket.padded_length)
     with torch.no_grad():
         golden = reference.vision_tower.patch_embed.proj(rows.real_rows(pixels)).flatten(1)
 
@@ -150,43 +150,43 @@ def check_patch_embed_linear(mesh_device, sp_axis, config, reference, bucket, gr
 @SYNTHETIC
 @BUCKET_PATCH_COUNTS
 @ENCODER_LINEAR_PATHS
-def test_encoder_linear(mesh_device, sp_axis, config, reference, bucket, size, paths):
-    check_encoder_linear(mesh_device, sp_axis, config, reference, paths, bucket, bucket_grid(bucket, size))
+def test_encoder_linear(mesh_device, config, reference, bucket, size, paths):
+    check_encoder_linear(mesh_device, config, reference, paths, bucket, bucket_grid(bucket, size))
 
 
 @SIMULATOR
 @SYNTHETIC
 @ENCODER_LINEAR_PATHS
-def test_encoder_linear_small(mesh_device, sp_axis, config, reference, paths):
+def test_encoder_linear_small(mesh_device, config, reference, paths):
     """Sized for ttsim: one chip's quarter of SIMULATOR_BUCKET."""
-    check_encoder_linear(mesh_device, sp_axis, config, reference, paths, SIMULATOR_BUCKET, SIMULATOR_GRID)
+    check_encoder_linear(mesh_device, config, reference, paths, SIMULATOR_BUCKET, SIMULATOR_GRID)
 
 
 @P150
 @SYNTHETIC
 @BUCKET_PATCH_COUNTS
 @PROJECTOR_LINEAR_PATHS
-def test_projector_linear(mesh_device, sp_axis, config, reference, bucket, size, paths):
-    check_projector_linear(mesh_device, sp_axis, config, reference, paths, bucket, bucket_grid(bucket, size))
+def test_projector_linear(mesh_device, config, reference, bucket, size, paths):
+    check_projector_linear(mesh_device, config, reference, paths, bucket, bucket_grid(bucket, size))
 
 
 @SIMULATOR
 @SYNTHETIC
 @PROJECTOR_LINEAR_PATHS
-def test_projector_linear_small(mesh_device, sp_axis, config, reference, paths):
+def test_projector_linear_small(mesh_device, config, reference, paths):
     """Sized for ttsim: one chip's quarter of SIMULATOR_BUCKET."""
-    check_projector_linear(mesh_device, sp_axis, config, reference, paths, SIMULATOR_BUCKET, SIMULATOR_GRID)
+    check_projector_linear(mesh_device, config, reference, paths, SIMULATOR_BUCKET, SIMULATOR_GRID)
 
 
 @P150
 @SYNTHETIC
 @BUCKET_PATCH_COUNTS
-def test_patch_embed_linear(mesh_device, sp_axis, config, reference, bucket, size):
-    check_patch_embed_linear(mesh_device, sp_axis, config, reference, bucket, bucket_grid(bucket, size))
+def test_patch_embed_linear(mesh_device, config, reference, bucket, size):
+    check_patch_embed_linear(mesh_device, config, reference, bucket, bucket_grid(bucket, size))
 
 
 @SIMULATOR
 @SYNTHETIC
-def test_patch_embed_linear_small(mesh_device, sp_axis, config, reference):
+def test_patch_embed_linear_small(mesh_device, config, reference):
     """Sized for ttsim: one chip's quarter of SIMULATOR_BUCKET."""
-    check_patch_embed_linear(mesh_device, sp_axis, config, reference, SIMULATOR_BUCKET, SIMULATOR_GRID)
+    check_patch_embed_linear(mesh_device, config, reference, SIMULATOR_BUCKET, SIMULATOR_GRID)

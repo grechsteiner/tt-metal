@@ -59,13 +59,9 @@ from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     sp_shard,
 )
 from models.experimental.kimi_k3_moonvit_v2.tests.grids import FULL_SIZE_IMAGES, PERF_CASES
-from models.experimental.kimi_k3_moonvit_v2.tt import host_prep
-from models.experimental.kimi_k3_moonvit_v2.tt.model_config import (
-    BUCKETS,
-    compute_kernel_config,
-    resolve_parallel,
-    select_bucket,
-)
+from models.experimental.kimi_k3_moonvit_v2.tests import host_prep
+from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import BUCKETS, select_bucket
+from models.experimental.kimi_k3_moonvit_v2.tt.model_config import compute_kernel_config, resolve_parallel
 from models.experimental.kimi_k3_moonvit_v2.tt.patch_embed import TT_Patch_Embed
 from models.experimental.kimi_k3_moonvit_v2.tt.rope import TT_Rope
 from models.experimental.kimi_k3_moonvit_v2.tt.vision_block import TT_Vision_Block
@@ -128,7 +124,7 @@ def check_quality(
         golden_w, actual_w = golden, actual
     else:
         golden_w, actual_w = (
-            host_prep.to_window_order(t, *image_grid, config.merge_kernel_size) for t in (golden, actual)
+            host_prep.to_window_order(t, 1, *image_grid, config.merge_kernel_size) for t in (golden, actual)
         )
     rows = select_bucket(config, 1, *image_grid).padded_length // (config.merge_area if merged else 1) // sp_factor
     for chip in range(sp_factor):
@@ -137,10 +133,10 @@ def check_quality(
     assert_quality_parts(parts, pcc, relative_rmse, label)
 
 
-def to_host(t: ttnn.Tensor, mesh_device, sp_axis: int, config, image_grid) -> torch.Tensor:
+def to_host(t: ttnn.Tensor, mesh_device: int, config, image_grid) -> torch.Tensor:
     """Gather the device rows and put them back in raster order."""
     h, w = image_grid
-    return host_prep.from_window_order(sp_gather(t, mesh_device, sp_axis, h * w), h, w, config.merge_kernel_size)
+    return host_prep.from_window_order(sp_gather(t, mesh_device, h * w), 1, h, w, config.merge_kernel_size)
 
 
 def share_parameters(source, target) -> None:
@@ -158,14 +154,14 @@ def share_parameters(source, target) -> None:
         target_parameter._data = parameter.data
 
 
-def layer_forward(mesh_device, sp_axis, num_links, config, reference, saved, image_grid, layer, *, twice=False):
+def layer_forward(mesh_device, config, reference, saved, image_grid, layer, *, twice=False):
     """`(forward, parallel)`: `forward()` runs `blocks[layer]` on the saved input to that block (the
     patch-embed output for layer 0, else the previous block's saved output), held on device.
 
     `twice`: `forward()` runs the block on that input a second time, on CCL slot 1 (the first run is on
     slot 0; same weights), and returns the second output. Back-to-back trace replays then never run two
     ring attention calls in a row on the same slot (see `ccl.py`)."""
-    parallel = resolve_parallel(mesh_device, *ring_parallel(mesh_device, sp_axis, num_links), config)
+    parallel = resolve_parallel(mesh_device, *ring_parallel(mesh_device), config)
     kernel_config = compute_kernel_config(mesh_device)
     tt = TT_Vision_Block(
         config, mesh_device=mesh_device, parallel=parallel, compute_kernel_config=kernel_config, ccl_slot=0
@@ -176,9 +172,9 @@ def layer_forward(mesh_device, sp_axis, num_links, config, reference, saved, ima
     bucket = select_bucket(config, 1, h, w)
     x = saved("patch_embed" if layer == 0 else goldens.block_file(layer - 1)[:-3])
     tt_rope = TT_Rope(config, padded_length=bucket.padded_length, mesh_device=mesh_device, parallel=parallel)
-    rope = tt_rope.write(*host_prep.rope_tables(config, h, w, bucket.padded_length))
-    x_window = host_prep.to_window_order(x, h, w, config.merge_kernel_size)
-    x_dev = sp_shard(x_window, mesh_device, sp_axis, bucket.padded_length, ttnn.float32)
+    rope = tt_rope.write(*host_prep.rope_tables(config, 1, h, w, bucket.padded_length))
+    x_window = host_prep.to_window_order(x, 1, h, w, config.merge_kernel_size)
+    x_dev = sp_shard(x_window, mesh_device, bucket.padded_length, ttnn.float32)
     logical_n = logical_length_tensor(mesh_device, h * w)
     if not twice:
         return (lambda: tt(x_dev, rope, logical_n, bucket.op_configs)), parallel
@@ -211,40 +207,38 @@ def check_layer(saved, out, config, parallel, image_grid, layer, label=""):
 @RING
 @REAL
 @ALL_LAYERS
-def test_full_size_layer(mesh_device, sp_axis, num_links, config, reference, saved, image_grid, layer):
+def test_full_size_layer(mesh_device, config, reference, saved, image_grid, layer):
     """`blocks[layer]` on the saved input to that block against its saved output. Each layer's own
     error, without the error of the layers before it."""
-    forward, parallel = layer_forward(mesh_device, sp_axis, num_links, config, reference, saved, image_grid, layer)
-    out = to_host(forward(), mesh_device, sp_axis, config, image_grid)
+    forward, parallel = layer_forward(mesh_device, config, reference, saved, image_grid, layer)
+    out = to_host(forward(), mesh_device, config, image_grid)
     check_layer(saved, out, config, parallel, image_grid, layer)
 
 
 @RING_TRACE
 @REAL
-def test_full_size_layer_trace(mesh_device, sp_axis, num_links, config, reference, saved, image_grid):
+def test_full_size_layer_trace(mesh_device, config, reference, saved, image_grid):
     """`test_full_size_layer` traced, for `blocks[TRACE_LAYER]`. The trace runs the layer twice on the
     same input (CCL slots 0 and 1, `layer_forward(twice=True)`); the time per layer is half a replay."""
     layer = TRACE_LAYER
     h, w = image_grid
-    forward, parallel = layer_forward(
-        mesh_device, sp_axis, num_links, config, reference, saved, image_grid, layer, twice=True
-    )
+    forward, parallel = layer_forward(mesh_device, config, reference, saved, image_grid, layer, twice=True)
     out = forward()
-    untraced = to_host(out, mesh_device, sp_axis, config, image_grid)
+    untraced = to_host(out, mesh_device, config, image_grid)
     ttnn.deallocate(out)
 
     with Trace(mesh_device, forward) as trace:
-        out = to_host(trace.replay(), mesh_device, sp_axis, config, image_grid)
+        out = to_host(trace.replay(), mesh_device, config, image_grid)
         assert_same_as_untraced(untraced, out, f"layer {layer}")
         check_layer(saved, out, config, parallel, image_grid, layer, "traced ")
         milliseconds = trace.time_replays(f"full-size {h}x{w} layer {layer}, run twice")
         logger.info(f"full-size {h}x{w} layer {layer}: {milliseconds / 2:.3f} ms per traced layer")
 
 
-def encoder_inputs(mesh_device, sp_axis, num_links, config, reference, image_grid):
+def encoder_inputs(mesh_device, config, reference, image_grid):
     """`(patch_embed, encoder, inputs, parallel)`: both modules with the checkpoint's weights, and the
     device inputs for the pixels `goldens.py` used, held on device, with the op configs of the image's bucket."""
-    parallel = resolve_parallel(mesh_device, *ring_parallel(mesh_device, sp_axis, num_links), config)
+    parallel = resolve_parallel(mesh_device, *ring_parallel(mesh_device), config)
     kernel_config = compute_kernel_config(mesh_device)
     tower = reference.vision_tower
     patch_embed = TT_Patch_Embed(config, mesh_device=mesh_device, compute_kernel_config=kernel_config)
@@ -259,8 +253,8 @@ def encoder_inputs(mesh_device, sp_axis, num_links, config, reference, image_gri
     host = host_prep.prepare_host_inputs(config, patch_embed.pos_emb_weight, pixels, grid_thws, bucket.padded_length)
     tt_rope = TT_Rope(config, padded_length=bucket.padded_length, mesh_device=mesh_device, parallel=parallel)
     inputs = {
-        "patches": sp_shard(host["patches"], mesh_device, sp_axis, bucket.padded_length, layout=ttnn.ROW_MAJOR_LAYOUT),
-        "pos_emb": sp_shard(host["pos_emb"], mesh_device, sp_axis, bucket.padded_length, ttnn.float32),
+        "patches": sp_shard(host["patches"], mesh_device, bucket.padded_length, layout=ttnn.ROW_MAJOR_LAYOUT),
+        "pos_emb": sp_shard(host["pos_emb"], mesh_device, bucket.padded_length, ttnn.float32),
         "rope": tt_rope.write(host["cos"], host["sin"]),
         "logical_n": logical_length_tensor(mesh_device, host["logical_n"]),
         "op_configs": bucket.op_configs,
@@ -283,17 +277,15 @@ def check_encoder(saved, out, config, parallel, image_grid, label=""):
 
 @RING
 @REAL
-def test_full_size_encoder(mesh_device, sp_axis, num_links, config, reference, saved, image_grid):
+def test_full_size_encoder(mesh_device, config, reference, saved, image_grid):
     """Patch embed then all 27 blocks and the final norm on the same pixels `goldens.py` used, against
     the saved patch-embed and `final_layernorm` outputs."""
-    patch_embed, encoder, inputs, parallel = encoder_inputs(
-        mesh_device, sp_axis, num_links, config, reference, image_grid
-    )
+    patch_embed, encoder, inputs, parallel = encoder_inputs(mesh_device, config, reference, image_grid)
     x = patch_embed(inputs["patches"], inputs["pos_emb"], inputs["op_configs"])
     # Checked first so a wrong encoder input is reported as such, not as an encoder error.
     check_quality(
         saved("patch_embed"),
-        to_host(x, mesh_device, sp_axis, config, image_grid),
+        to_host(x, mesh_device, config, image_grid),
         LAYER_PCC,
         LAYER_RELATIVE_RMSE,
         config,
@@ -302,25 +294,25 @@ def test_full_size_encoder(mesh_device, sp_axis, num_links, config, reference, s
         "patch embed",
     )
     out = encoder(x, inputs["rope"], inputs["logical_n"], inputs["op_configs"])
-    check_encoder(saved, to_host(out, mesh_device, sp_axis, config, image_grid), config, parallel, image_grid)
+    check_encoder(saved, to_host(out, mesh_device, config, image_grid), config, parallel, image_grid)
 
 
 @RING_TRACE
 @REAL
-def test_full_size_encoder_trace(mesh_device, sp_axis, num_links, config, reference, saved, image_grid):
+def test_full_size_encoder_trace(mesh_device, config, reference, saved, image_grid):
     """`test_full_size_encoder` traced as the service traces it: the encoder trace of `ModelTraces` (patch embed
     through the final norm), checked on its output only (`test_full_size_encoder` checks the patch embed), and timed
     on its own."""
-    tt, pixels, grid_thws = model_inputs(mesh_device, sp_axis, num_links, config, reference, image_grid)
+    tt, pixels, grid_thws = model_inputs(mesh_device, config, reference, image_grid)
     h, w = image_grid
-    bucket, _ = tt.prepare_inputs(pixels, grid_thws)
+    bucket, frames = tt.prepare_inputs(pixels, grid_thws)
     out = tt.encode(bucket)
-    untraced = to_host(out, mesh_device, sp_axis, config, image_grid)
+    untraced = to_host(out, mesh_device, config, image_grid)
     ttnn.deallocate(out)
 
     with ModelTraces(tt) as traces:
-        traces.replay(bucket)
-        out = to_host(bucket.traces.encoder.output, mesh_device, sp_axis, config, image_grid)
+        traces.replay(bucket, frames)
+        out = to_host(bucket.traces.encoder.output, mesh_device, config, image_grid)
         assert_same_as_untraced(untraced, out, "encoder")
         check_encoder(saved, out, config, tt.parallel, image_grid, "traced ")
         traces.time_encoder_replays(
@@ -329,9 +321,9 @@ def test_full_size_encoder_trace(mesh_device, sp_axis, num_links, config, refere
         )
 
 
-def model_inputs(mesh_device, sp_axis, num_links, config, reference, image_grid):
+def model_inputs(mesh_device, config, reference, image_grid):
     """`(model, pixels, grid_thws)`: the full model with the checkpoint's weights, and the pixels `goldens.py` used."""
-    tt = build_model(mesh_device, sp_axis, num_links, config, reference)
+    tt = build_model(mesh_device, config, reference)
     pixels, grid_thws = random_patches(config, [(1, *image_grid)], SEED)
     return tt, pixels, grid_thws
 
@@ -352,21 +344,21 @@ def check_model(saved, out, config, parallel, image_grid, label=""):
 
 @RING
 @REAL
-def test_full_size_model(mesh_device, sp_axis, num_links, config, reference, saved, image_grid):
+def test_full_size_model(mesh_device, config, reference, saved, image_grid):
     """The full model (patch embed, all 27 blocks, final norm, patch merger, projector) on the pixels
     `goldens.py` used, against the saved `mm_projector` output."""
-    tt, pixels, grid_thws = model_inputs(mesh_device, sp_axis, num_links, config, reference, image_grid)
+    tt, pixels, grid_thws = model_inputs(mesh_device, config, reference, image_grid)
     check_model(saved, tt.run(pixels, grid_thws), config, tt.parallel, image_grid)
 
 
 @RING_TRACE
 @REAL
-def test_full_size_model_trace(mesh_device, sp_axis, num_links, config, reference, saved, image_grid):
+def test_full_size_model_trace(mesh_device, config, reference, saved, image_grid):
     """`test_full_size_model` traced as the service traces it (`ModelTraces`: the encoder trace, then the
     merge-and-project trace of one frame). Host prep, the input writes and the gather stay outside them. Logs the
     traced device time, then one host-in, host-out run that rewrites the inputs, replays and gathers (`run` with the
     traces)."""
-    tt, pixels, grid_thws = model_inputs(mesh_device, sp_axis, num_links, config, reference, image_grid)
+    tt, pixels, grid_thws = model_inputs(mesh_device, config, reference, image_grid)
     h, w = image_grid
     merged_n = h * w // config.merge_area
     bucket, frames = tt.prepare_inputs(pixels, grid_thws)
@@ -406,7 +398,7 @@ def test_full_size_model_trace(mesh_device, sp_axis, num_links, config, referenc
 
 @RING_TRACE
 @REAL
-def test_model_trace_perf(mesh_device, sp_axis, num_links, config, reference):
+def test_model_trace_perf(mesh_device, config, reference):
     """The full model traced as the service traces it, timed in every bucket on its PERF_CASES. For time only: no saved
     outputs, no output checks. Asserts each time per replay (the encoder trace, then the merge-and-project trace of the
     grid's frame count) is within the case's limits for the system mesh; one with no limits there is only logged.
@@ -414,7 +406,7 @@ def test_model_trace_perf(mesh_device, sp_axis, num_links, config, reference):
     system_shape = tuple(ttnn._ttnn.multi_device.SystemMeshDescriptor().shape())
     if system_shape not in (LOUDBOX_SHAPE, GALAXY_SHAPE):
         pytest.skip(f"no time limit for system mesh {system_shape}")
-    tt = build_model(mesh_device, sp_axis, num_links, config, reference)
+    tt = build_model(mesh_device, config, reference)
     failures = []
     with ModelTraces(tt) as traces:
         for bucket_config in BUCKETS:

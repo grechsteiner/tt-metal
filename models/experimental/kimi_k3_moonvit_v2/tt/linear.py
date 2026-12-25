@@ -10,7 +10,7 @@ import torch
 
 import ttnn
 
-from .model_config import Matmul2DBlocks, MatmulBlocks
+from .bucket_config import Matmul2DBlocks, MatmulBlocks
 from .module import Module, Parameter
 
 # `activation_fn` names -> the unary op `ttnn.linear` applies for the same name.
@@ -24,9 +24,9 @@ class Linear(Module):
     """`y = x @ W.T`, weight stored transposed as [in, out]; loads a torch `nn.Linear` state.
 
     The weight is DRAM interleaved; the input may be in DRAM or L1, and `memory_config` is the output's.
-    `forward` takes `blocks`, since each bucket has its own (`model_config.OpConfigs`), and they pick the op:
-    `model_config.MatmulBlocks` runs `ttnn.experimental.minimal_matmul` with those block sizes on the device's whole
-    worker grid; `model_config.Matmul2DBlocks` runs `ttnn.linear` with a 2D multicast program config.
+    `forward` takes `blocks`, since each bucket has its own (`bucket_config.OpConfigs`), and they pick the op:
+    `bucket_config.MatmulBlocks` runs `ttnn.experimental.minimal_matmul` with those block sizes on the device's whole
+    worker grid; `bucket_config.Matmul2DBlocks` runs `ttnn.linear` with a 2D multicast program config.
 
     `output_chunks` splits the output's columns into that many equal tensors, each in `memory_config`: the layer
     then runs `ttnn.experimental.minimal_matmul_split` with `blocks` (`MatmulBlocks`) and

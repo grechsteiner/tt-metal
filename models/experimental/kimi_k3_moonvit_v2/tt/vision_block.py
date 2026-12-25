@@ -19,7 +19,8 @@ import torch
 
 import ttnn
 
-from .model_config import MoonViTConfig, OpConfigs, VisionParallel, linear_kernel_config
+from .bucket_config import OpConfigs
+from .model_config import MoonViTConfig, VisionParallel, linear_kernel_config
 from .module import Module, rename_substate
 from .rms_norm import RMSNorm
 from .rope import RopeTensors

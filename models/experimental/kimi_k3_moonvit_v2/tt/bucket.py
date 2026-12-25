@@ -4,7 +4,7 @@
 
 """One bucket of the vision model on device: a padded length with everything that depends on it.
 
-`TT_MoonViT_Vision_Model` builds a `Bucket` for each of `config.buckets` (`model_config.BucketConfig`). A bucket owns
+`TT_MoonViT_Vision_Model` builds a `Bucket` for each of `config.buckets` (`bucket_config.BucketConfig`). A bucket owns
 its device inputs, its op configs and, once `trace.ModelTraces` has captured them, its traces. The modules, and so the
 weights, are shared by every bucket. Ring attention's K/V gather buffers are per bucket too: `TT_CCL` keys them by
 shape.
@@ -19,8 +19,9 @@ import torch
 import ttnn
 
 from . import host_fill
+from .bucket_config import BucketConfig, OpConfigs
 from .device_input import DeviceInput
-from .model_config import BucketConfig, MoonViTConfig, OpConfigs, VisionParallel
+from .model_config import MoonViTConfig, VisionParallel
 from .rope import TT_Rope
 
 if TYPE_CHECKING:
@@ -91,8 +92,8 @@ class Bucket:
         if self._grid == (t, h, w) and self._grid_weight is weight:
             return
         self._grid = None  # until every write below has completed
-        self.pos_emb.write_rows(host_fill.PosEmbedTable(weight, self.config).window_rows(h, w, t))
-        self.rope.write(*host_fill.rope_window_rows(self.config, h, w, t))
+        self.pos_emb.write_rows(host_fill.PosEmbedTable(weight, self.config).window_rows(t, h, w))
+        self.rope.write(*host_fill.rope_window_rows(self.config, t, h, w))
         self.logical_n.write(torch.tensor(t * h * w, dtype=torch.int64))
         self._grid, self._grid_weight = (t, h, w), weight
 

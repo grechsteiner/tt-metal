@@ -5,21 +5,27 @@
 """Configuration for the MoonViT-V2 encoder, patch merger and projector.
 
 `MoonViTConfig` holds the architecture; its defaults are the Kimi-K3 `vision_config`, and
-`from_hf_config` reads the same fields from a checkpoint's `config.json`. `BucketConfig` is one padded
-length the encoder runs at, with the frame counts it serves and its op configs (`OpConfigs`);
-`select_bucket` picks the one a grid runs in. `VisionParallel` is the mesh layout the TT modules
-receive, resolved from a sequence-parallel `ParallelFactor` and the `TT_CCL` that owns the ring
-resources (`ccl.py`). This module imports no ttnn at import time, so host prep and the CPU tests can
-use it.
+`from_hf_config` reads the same fields from a checkpoint's `config.json`. Its buckets are defined in
+`bucket_config.py`. `VisionParallel` is the mesh layout the TT modules receive, resolved from a
+sequence-parallel `ParallelFactor` and the `TT_CCL` that owns the ring resources (`ccl.py`). This module
+imports no ttnn at import time, so host prep and the CPU tests can use it.
 """
 
 from __future__ import annotations
 
 import json
-import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
+
+from .bucket_config import (
+    BUCKETS,
+    LONG_BUCKET_LENGTH,
+    MERGE_KERNEL_SIZE,
+    ONE_DEVICE_MAX_PATCHES,
+    BucketConfig,
+    check_bucket_split,
+)
 
 if TYPE_CHECKING:
     import torch
@@ -30,163 +36,6 @@ if TYPE_CHECKING:
 
 # The processor's `in_patch_limit` (`preprocessor_config.json`).
 IN_PATCH_LIMIT = 65536
-# The largest grid the processor can produce for any image size: 510x132, from a 1889x7377 image.
-# `in_patch_limit` is not a hard cap on it: the processor applies the limit to the image's whole
-# patches before the resize, which rounds them down, and pads to 28 px after it.
-MAX_PROCESSOR_PATCHES = 67320
-# Video: the processor resizes each frame to `in_patch_limit_each_frame`
-# and the encoder attends over chunks of `temporal_merge_kernel_size` frames at once, so one chunk is one
-# sequence. The largest frame grid is 496x36, from a 489x7081 frame (found by searching every frame size
-# up to 20,000 px a side; rounded down and padded as above), so the largest chunk, 71,424 patches, is
-# larger than the largest image.
-IN_PATCH_LIMIT_EACH_FRAME = 16384
-TEMPORAL_MERGE_KERNEL_SIZE = 4
-# The rest of the processor's video keys (`preprocessor_config.json`; `tt/video_prep.py`): a video's patch budget,
-# the rate frames are sampled at, the frame cap (none) and how each chunk's start time is written.
-IN_PATCH_LIMIT_VIDEO = 655360
-SAMPLE_FPS = 8.0
-MAX_NUM_FRAMES_EACH_VIDEO = None
-MAX_FRAMES_PER_VIDEO = 640
-MIN_CHUNK_TOKENS = 39
-TIMESTAMP_MODE = "hh:mm:ss.fff"
-MAX_FRAME_PATCHES = 17856
-MAX_CHUNK_PATCHES = TEMPORAL_MERGE_KERNEL_SIZE * MAX_FRAME_PATCHES  # 71,424
-# The layout the model targets: a padded sequence split over a ring of RING_SIZE chips.
-RING_SIZE = 4
-TILE_ROWS = 32
-# Default `MoonViTConfig.merge_kernel_size`, defined here so the bucket lengths can use it.
-MERGE_KERNEL_SIZE = (2, 2)
-ALL_FRAME_COUNTS = tuple(range(1, TEMPORAL_MERGE_KERNEL_SIZE + 1))
-
-
-def bucket_length_multiple(
-    frame_counts: tuple[int, ...],
-    sp_factor: int = RING_SIZE,
-    merge_area: int = MERGE_KERNEL_SIZE[0] * MERGE_KERNEL_SIZE[1],
-) -> int:
-    """What the length of a bucket that serves grids of `frame_counts` frames must be a multiple of: each of
-    `sp_factor` chips' share is then a whole number of 32-row tiles after the merge of t frames of 2x2 windows
-    (`TT_Patch_Merger`), for every t."""
-    return sp_factor * merge_area * TILE_ROWS * math.lcm(*frame_counts)
-
-
-# The lengths of the short, medium and longest buckets (`BUCKETS`).
-SHORT_BUCKET_LENGTH = bucket_length_multiple(ALL_FRAME_COUNTS)  # 6,144
-MEDIUM_BUCKET_LENGTH = 4 * SHORT_BUCKET_LENGTH  # 24,576
-RING_MAX_PATCHES = (
-    -(-max(MAX_PROCESSOR_PATCHES, MAX_CHUNK_PATCHES) // SHORT_BUCKET_LENGTH) * SHORT_BUCKET_LENGTH
-)  # 73,728
-# One device without the split runs at most one ring chip's share of the longest bucket.
-ONE_DEVICE_MAX_PATCHES = RING_MAX_PATCHES // RING_SIZE
-
-
-class MatmulBlocks(NamedTuple):
-    """Block and subblock sizes, in tiles, of a `Linear`'s `ttnn.experimental.minimal_matmul`, or of its
-    `ttnn.experimental.minimal_matmul_split` when the `Linear` splits its output (`output_chunks`)."""
-
-    m: int
-    k: int
-    n: int
-    subblock_h: int
-    subblock_w: int
-
-
-class Matmul2DBlocks(NamedTuple):
-    """A `Linear`'s `ttnn.linear` with a 2D multicast program config
-    (`MatmulMultiCoreReuseMultiCastProgramConfig`), sizes in tiles. Rows are split over the grid's
-    `grid_y` rows and output columns over its `grid_x` columns; `Linear` derives the per-core
-    block from the input's row count."""
-
-    grid_x: int
-    grid_y: int
-    in0_block_w: int
-    subblock_h: int
-    subblock_w: int
-    out_block_h: int
-    out_block_w: int
-
-
-class OpConfigs(NamedTuple):
-    """The op configs of one bucket: ring attention's Q and K chunk sizes, in rows (`vision_attention.py`), and the
-    blocks of every `Linear`. The modules take them per call, so one set of weights serves every bucket.
-
-    Both chunk sizes are multiples of 32. A chunk size that divides each chip's rows leaves no chunk partly empty."""
-
-    q_chunk_size: int
-    k_chunk_size: int
-    patch_embed: Matmul2DBlocks
-    wqkv: MatmulBlocks
-    wo: MatmulBlocks
-    mlp_fc0: MatmulBlocks
-    mlp_fc1: MatmulBlocks
-    projector_fc0: MatmulBlocks
-    projector_fc1: MatmulBlocks
-
-
-@dataclass(frozen=True)
-class BucketConfig:
-    """One padded length the encoder runs at: every grid in it is padded to `padded_length` rows, split over
-    the ring. It serves grids of `frame_counts` frames. Its length must be a multiple of
-    `bucket_length_multiple(frame_counts)` (`resolve_parallel` checks it for the mesh)."""
-
-    padded_length: int
-    op_configs: OpConfigs
-    frame_counts: tuple[int, ...] = ALL_FRAME_COUNTS
-
-    def holds(self, t: int, h: int, w: int) -> bool:
-        return t in self.frame_counts and t * h * w <= self.padded_length
-
-
-BUCKETS = (
-    BucketConfig(
-        padded_length=SHORT_BUCKET_LENGTH,
-        op_configs=OpConfigs(
-            q_chunk_size=192,
-            k_chunk_size=512,
-            patch_embed=Matmul2DBlocks(
-                grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
-            ),
-            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
-            wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
-            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
-            mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
-            projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
-            projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
-        ),
-    ),
-    BucketConfig(
-        padded_length=MEDIUM_BUCKET_LENGTH,
-        op_configs=OpConfigs(
-            q_chunk_size=192,
-            k_chunk_size=512,
-            patch_embed=Matmul2DBlocks(
-                grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
-            ),
-            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
-            wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
-            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
-            mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
-            projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
-            projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
-        ),
-    ),
-    BucketConfig(
-        padded_length=RING_MAX_PATCHES,
-        op_configs=OpConfigs(
-            q_chunk_size=192,
-            k_chunk_size=512,
-            patch_embed=Matmul2DBlocks(
-                grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
-            ),
-            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
-            wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
-            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
-            mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
-            projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
-            projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
-        ),
-    ),
-)
 
 
 @dataclass(frozen=True)
@@ -215,7 +64,7 @@ class MoonViTConfig:
     in_patch_limit: int = IN_PATCH_LIMIT
     # The most patches one grid may have; a grid over it is rejected. The default holds every grid the processor
     # makes, and the largest video chunk (`MAX_CHUNK_PATCHES`).
-    max_patches: int = RING_MAX_PATCHES
+    max_patches: int = LONG_BUCKET_LENGTH
     # The padded lengths: a grid is padded to the rows of the shortest bucket that holds it (`select_bucket`), and
     # ring attention masks the padding.
     buckets: tuple[BucketConfig, ...] = BUCKETS
@@ -330,36 +179,6 @@ def check_grid(grid_thws: torch.Tensor, config: MoonViTConfig) -> tuple[int, int
     return t, h, w
 
 
-def check_buckets(config: MoonViTConfig) -> None:
-    """ValueError unless `config.buckets` have distinct lengths, each serves one or more distinct frame counts from 1
-    to `pos_emb_time`, and every frame count has a bucket that holds its largest grid, `max_patches` patches."""
-    lengths = [bucket.padded_length for bucket in config.buckets]
-    if len(set(lengths)) != len(lengths):
-        raise ValueError(f"two buckets of the same length: {lengths}")
-    for bucket in config.buckets:
-        counts = bucket.frame_counts
-        if not counts or len(set(counts)) != len(counts) or not all(1 <= t <= config.pos_emb_time for t in counts):
-            raise ValueError(
-                f"frame_counts={counts} of the {bucket.padded_length}-row bucket: expected one or more distinct "
-                f"counts from 1 to {config.pos_emb_time}"
-            )
-    for t in range(1, config.pos_emb_time + 1):
-        longest = max((bucket.padded_length for bucket in config.buckets if t in bucket.frame_counts), default=0)
-        if longest < config.max_patches:
-            raise ValueError(
-                f"no bucket holds {config.max_patches} patches of {t}-frame grids: the longest that serves them has "
-                f"{longest} rows"
-            )
-
-
-def select_bucket(config: MoonViTConfig, t: int, h: int, w: int) -> BucketConfig:
-    """The shortest of `config.buckets` that serves t frames and holds a (t, h, w) grid."""
-    holding = [bucket for bucket in config.buckets if bucket.holds(t, h, w)]
-    if not holding:
-        raise ValueError(f"no bucket holds grid {t}x{h}x{w}")
-    return min(holding, key=lambda bucket: bucket.padded_length)
-
-
 class VisionParallel(NamedTuple):
     """Sequence parallelism only: weights are replicated, the sequence is split along `sp_axis`."""
 
@@ -370,24 +189,6 @@ class VisionParallel(NamedTuple):
     @property
     def sp(self) -> bool:
         return self.sp_factor > 1
-
-
-def _check_bucket_split(config: MoonViTConfig, sp_factor: int) -> None:
-    """ValueError unless each bucket splits over `sp_factor` devices into whole tiles after merging, for every frame
-    count it serves, and its attention chunks are whole tiles."""
-    for bucket in config.buckets:
-        multiple = bucket_length_multiple(bucket.frame_counts, sp_factor, config.merge_area)
-        if bucket.padded_length <= 0 or bucket.padded_length % multiple:
-            raise ValueError(
-                f"a bucket of {bucket.padded_length} rows does not split into tiles over {sp_factor} devices "
-                f"after merging grids of {bucket.frame_counts} frames: it must be a multiple of {multiple}"
-            )
-        for name in ("q_chunk_size", "k_chunk_size"):
-            size = getattr(bucket.op_configs, name)
-            if size <= 0 or size % TILE_ROWS:
-                raise ValueError(
-                    f"{name}={size} of the {bucket.padded_length}-row bucket is not a multiple of {TILE_ROWS}"
-                )
 
 
 def resolve_parallel(
@@ -405,13 +206,13 @@ def resolve_parallel(
                 f"a bucket of {longest} rows on one device: it runs at most one ring chip's share, "
                 f"{ONE_DEVICE_MAX_PATCHES} rows"
             )
-        _check_bucket_split(config, 1)
+        check_bucket_split(config, 1)
         return VisionParallel(sp_axis=None, sp_factor=1, ccl=ccl)
     if ccl is None:
         raise ValueError("sequence parallelism needs a TT_CCL")
     if tuple(mesh_device.shape)[sp.mesh_axis] != sp.factor:
         raise ValueError(f"sp factor {sp.factor} != mesh axis {sp.mesh_axis} size {tuple(mesh_device.shape)}")
-    _check_bucket_split(config, sp.factor)
+    check_bucket_split(config, sp.factor)
     return VisionParallel(sp_axis=sp.mesh_axis, sp_factor=sp.factor, ccl=ccl)
 
 

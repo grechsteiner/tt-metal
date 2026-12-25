@@ -31,7 +31,7 @@ from models.experimental.kimi_k3_moonvit_v2.service.media import (
     _stub_rows,
     tokenizer_source,
 )
-from models.experimental.kimi_k3_moonvit_v2.tests.common import (
+from models.experimental.kimi_k3_moonvit_v2.tests.media_helpers import (
     MEDIA_CONFIG,
     MEDIA_PAD,
     random_array,

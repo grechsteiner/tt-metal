@@ -19,10 +19,10 @@ import ttnn
 
 from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     SYNTHETIC,
-    device_config,
+    one_chip_config,
     random_tensor,
     assert_quality,
-    MeshRows,
+    ChipRows,
     P150,
     SIMULATOR,
 )
@@ -44,7 +44,7 @@ RELATIVE_RMSE = 0.01
 ENCODER_NORMS = pytest.mark.parametrize("name", ["norm0", "norm1"])
 
 
-def check_rms_norm(mesh_device, tt: RMSNorm, torch_norm, rows: MeshRows, input_dtype) -> None:
+def check_rms_norm(mesh_device, tt: RMSNorm, torch_norm, rows: ChipRows, input_dtype) -> None:
     """`tt` is the production module's norm; `input_dtype` is what it reads in the model."""
     tt.load_torch_state_dict(torch_norm.state_dict())
 
@@ -56,12 +56,12 @@ def check_rms_norm(mesh_device, tt: RMSNorm, torch_norm, rows: MeshRows, input_d
     assert_quality(golden, rows.gather(out, mesh_device), relative_rmse=RELATIVE_RMSE)
 
 
-def check_encoder_rms_norm(mesh_device, sp_axis, config, reference, name, bucket, grid) -> None:
-    """A norm of the first block. `grid` is padded to the bucket's length; one chip runs its quarter (`MeshRows`). The
+def check_encoder_rms_norm(mesh_device, config, reference, name, bucket, grid) -> None:
+    """A norm of the first block. `grid` is padded to the bucket's length; one chip runs its quarter (`ChipRows`). The
     norm reads the fp32 residual stream."""
     torch_norm = reference.vision_tower.encoder.blocks[0].get_submodule(name)
     assert torch_norm.eps is None
-    tt_config = device_config(config, sp_axis)
+    tt_config = one_chip_config(config)
     block = TT_Vision_Block(
         tt_config,
         mesh_device=mesh_device,
@@ -69,16 +69,16 @@ def check_encoder_rms_norm(mesh_device, sp_axis, config, reference, name, bucket
         compute_kernel_config=compute_kernel_config(mesh_device),
     )
     ((_, h, w),) = grid
-    rows = MeshRows(h * w, bucket.padded_length, sp_axis)
+    rows = ChipRows(h * w, bucket.padded_length)
     check_rms_norm(mesh_device, getattr(block, name), torch_norm, rows, ttnn.float32)
 
 
-def check_final_rms_norm(mesh_device, sp_axis, config, reference, bucket, grid) -> None:
-    """`grid` padded to the bucket's length; one chip runs its quarter (`MeshRows`). The
+def check_final_rms_norm(mesh_device, config, reference, bucket, grid) -> None:
+    """`grid` padded to the bucket's length; one chip runs its quarter (`ChipRows`). The
     norm reads the fp32 residual stream."""
     torch_norm = reference.vision_tower.encoder.final_layernorm
     assert torch_norm.eps is None
-    tt_config = device_config(config, sp_axis)
+    tt_config = one_chip_config(config)
     encoder = TT_MoonViT_Encoder(
         tt_config,
         mesh_device=mesh_device,
@@ -86,22 +86,22 @@ def check_final_rms_norm(mesh_device, sp_axis, config, reference, bucket, grid) 
         compute_kernel_config=compute_kernel_config(mesh_device),
     )
     ((_, h, w),) = grid
-    rows = MeshRows(h * w, bucket.padded_length, sp_axis)
+    rows = ChipRows(h * w, bucket.padded_length)
     check_rms_norm(mesh_device, encoder.final_layernorm, torch_norm, rows, ttnn.float32)
 
 
-def check_projector_rms_norm(mesh_device, sp_axis, config, reference, bucket, grid) -> None:
+def check_projector_rms_norm(mesh_device, config, reference, bucket, grid) -> None:
     """The merged tokens of `grid`, padded to a quarter of the bucket's length (its length after merging);
-    one chip runs its quarter (`MeshRows`). The norm reads fc1's bf16 output."""
+    one chip runs its quarter (`ChipRows`). The norm reads fc1's bf16 output."""
     torch_norm = reference.mm_projector.post_norm
     assert torch_norm.eps == config.projector_norm_eps
     projector = TT_Projector(
-        device_config(config, sp_axis),
+        one_chip_config(config),
         mesh_device=mesh_device,
         compute_kernel_config=compute_kernel_config(mesh_device),
     )
     ((_, h, w),) = grid
-    rows = MeshRows(h * w // config.merge_area, bucket.padded_length // config.merge_area, sp_axis)
+    rows = ChipRows(h * w // config.merge_area, bucket.padded_length // config.merge_area)
     check_rms_norm(mesh_device, projector.post_norm, torch_norm, rows, ttnn.bfloat16)
 
 
@@ -109,41 +109,41 @@ def check_projector_rms_norm(mesh_device, sp_axis, config, reference, bucket, gr
 @SYNTHETIC
 @BUCKET_PATCH_COUNTS
 @ENCODER_NORMS
-def test_encoder_rms_norm(mesh_device, sp_axis, config, reference, bucket, size, name):
-    check_encoder_rms_norm(mesh_device, sp_axis, config, reference, name, bucket, bucket_grid(bucket, size))
+def test_encoder_rms_norm(mesh_device, config, reference, bucket, size, name):
+    check_encoder_rms_norm(mesh_device, config, reference, name, bucket, bucket_grid(bucket, size))
 
 
 @SIMULATOR
 @SYNTHETIC
 @ENCODER_NORMS
-def test_encoder_rms_norm_small(mesh_device, sp_axis, config, reference, name):
+def test_encoder_rms_norm_small(mesh_device, config, reference, name):
     """Sized for ttsim: one chip's quarter of SIMULATOR_BUCKET."""
-    check_encoder_rms_norm(mesh_device, sp_axis, config, reference, name, SIMULATOR_BUCKET, SIMULATOR_GRID)
+    check_encoder_rms_norm(mesh_device, config, reference, name, SIMULATOR_BUCKET, SIMULATOR_GRID)
 
 
 @P150
 @SYNTHETIC
 @BUCKET_PATCH_COUNTS
-def test_final_rms_norm(mesh_device, sp_axis, config, reference, bucket, size):
-    check_final_rms_norm(mesh_device, sp_axis, config, reference, bucket, bucket_grid(bucket, size))
+def test_final_rms_norm(mesh_device, config, reference, bucket, size):
+    check_final_rms_norm(mesh_device, config, reference, bucket, bucket_grid(bucket, size))
 
 
 @SIMULATOR
 @SYNTHETIC
-def test_final_rms_norm_small(mesh_device, sp_axis, config, reference):
+def test_final_rms_norm_small(mesh_device, config, reference):
     """Sized for ttsim: one chip's quarter of SIMULATOR_BUCKET."""
-    check_final_rms_norm(mesh_device, sp_axis, config, reference, SIMULATOR_BUCKET, SIMULATOR_GRID)
+    check_final_rms_norm(mesh_device, config, reference, SIMULATOR_BUCKET, SIMULATOR_GRID)
 
 
 @P150
 @SYNTHETIC
 @BUCKET_PATCH_COUNTS
-def test_projector_rms_norm(mesh_device, sp_axis, config, reference, bucket, size):
-    check_projector_rms_norm(mesh_device, sp_axis, config, reference, bucket, bucket_grid(bucket, size))
+def test_projector_rms_norm(mesh_device, config, reference, bucket, size):
+    check_projector_rms_norm(mesh_device, config, reference, bucket, bucket_grid(bucket, size))
 
 
 @SIMULATOR
 @SYNTHETIC
-def test_projector_rms_norm_small(mesh_device, sp_axis, config, reference):
+def test_projector_rms_norm_small(mesh_device, config, reference):
     """Sized for ttsim: one chip's quarter of SIMULATOR_BUCKET."""
-    check_projector_rms_norm(mesh_device, sp_axis, config, reference, SIMULATOR_BUCKET, SIMULATOR_GRID)
+    check_projector_rms_norm(mesh_device, config, reference, SIMULATOR_BUCKET, SIMULATOR_GRID)

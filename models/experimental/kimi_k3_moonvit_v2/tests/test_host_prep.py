@@ -2,8 +2,8 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU: `tt.host_prep` (the host-side prep for the device) against the reference modules, and `tt.host_fill` (the same
-inputs built fast for the device inputs) against `tt.host_prep`, bit for bit."""
+"""CPU: `tests.host_prep` (the readable host-side prep for the device) against the reference modules, and
+`tt.host_fill` (the same inputs built fast for the device inputs) against `tests.host_prep`, bit for bit."""
 
 from __future__ import annotations
 
@@ -11,7 +11,8 @@ import numpy as np
 import pytest
 import torch
 
-from models.experimental.kimi_k3_moonvit_v2.tt import host_fill, host_prep, image_prep
+from models.experimental.kimi_k3_moonvit_v2.tests import host_prep
+from models.experimental.kimi_k3_moonvit_v2.tt import host_fill, image_prep
 from models.experimental.kimi_k3_moonvit_v2.reference.kimi_k3_vision import load_vision_config
 from models.experimental.kimi_k3_moonvit_v2.reference.modeling_kimi_k3 import (
     MoonViT3dPretrainedModel,
@@ -27,7 +28,8 @@ from models.experimental.kimi_k3_moonvit_v2.tests.grids import (
     HOST_PREP_IMAGES_AND_VIDEOS,
     HOST_PREP_VIDEOS,
 )
-from models.experimental.kimi_k3_moonvit_v2.tt.model_config import select_bucket
+from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import select_bucket
+from models.experimental.kimi_k3_moonvit_v2.tt.rope import rot_transformation_mat
 
 
 @pytest.fixture(scope="module")
@@ -49,7 +51,7 @@ def test_patch_embed_is_a_matmul(config, tower):
 def test_time_embeds_match_reference(config, tower):
     """The reference builds `time_weight` at init (not in the checkpoint); time_embeds is it, bit for bit."""
     expected = tower.patch_embed.pos_emb.time_weight[:, 0]
-    assert torch.equal(host_prep.time_embeds(config.hidden_size, config.pos_emb_time), expected)
+    assert torch.equal(host_fill.time_embeds(config.hidden_size, config.pos_emb_time), expected)
 
 
 @HOST_PREP_IMAGES_AND_VIDEOS
@@ -76,9 +78,9 @@ def test_rope_tables_match_complex_rope_for_video(config, grid):
 
     k = config.merge_kernel_size
     padded_length = select_bucket(config, t, h, w).padded_length
-    cos, sin = (table[:n] for table in host_prep.rope_tables(config, h, w, padded_length, t))
-    q_window = host_prep.to_window_order(q, h, w, k, t).transpose(0, 1)
-    actual = host_prep.from_window_order(host_prep.apply_rope(q_window, cos, sin).transpose(0, 1), h, w, k, t)
+    cos, sin = (table[:n] for table in host_prep.rope_tables(config, t, h, w, padded_length))
+    q_window = host_prep.to_window_order(q, t, h, w, k).transpose(0, 1)
+    actual = host_prep.from_window_order(host_prep.apply_rope(q_window, cos, sin).transpose(0, 1), t, h, w, k)
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
 
 
@@ -97,7 +99,7 @@ def test_rope_cos_sin_matches_complex_rope(config, grid):
 
 
 def test_rotate_pairs_is_the_device_trans_mat(config):
-    trans_mat = host_prep.rot_transformation_mat()[0, 0]  # one 32x32 tile, applied per tile of head_dim
+    trans_mat = rot_transformation_mat()[0, 0]  # one 32x32 tile, applied per tile of head_dim
     x = random_tensor(5, config.head_dim, dtype=torch.float32)
     tiled = (x.unflatten(-1, (-1, 32)) @ trans_mat).flatten(-2)
     torch.testing.assert_close(host_prep.rotate_pairs(x), tiled)
@@ -109,9 +111,9 @@ def test_window_order_merges_by_reshape(config, grid):
     ((_, h, w),) = grid
     x = random_tensor(h * w, config.hidden_size, dtype=torch.float32)
     (expected,) = tpool_patch_merger(x, torch.tensor(grid), merge_kernel_size=config.merge_kernel_size)
-    window = host_prep.to_window_order(x, h, w, config.merge_kernel_size)
+    window = host_prep.to_window_order(x, 1, h, w, config.merge_kernel_size)
     torch.testing.assert_close(window.reshape(-1, config.merge_area, config.hidden_size), expected)
-    torch.testing.assert_close(host_prep.from_window_order(window, h, w, config.merge_kernel_size), x)
+    torch.testing.assert_close(host_prep.from_window_order(window, 1, h, w, config.merge_kernel_size), x)
 
 
 @HOST_PREP_VIDEOS
@@ -121,10 +123,10 @@ def test_window_order_merges_video_by_reshape(config, grid):
     ((t, h, w),) = grid
     x = random_tensor(t * h * w, config.hidden_size, dtype=torch.float32)
     (expected,) = tpool_patch_merger(x, torch.tensor(grid), merge_kernel_size=config.merge_kernel_size)
-    window = host_prep.to_window_order(x, h, w, config.merge_kernel_size, t)
+    window = host_prep.to_window_order(x, t, h, w, config.merge_kernel_size)
     merged = window.reshape(-1, t, config.merged_dim).mean(dim=1)
     torch.testing.assert_close(merged.reshape(-1, config.merge_area, config.hidden_size), expected)
-    torch.testing.assert_close(host_prep.from_window_order(window, h, w, config.merge_kernel_size, t), x)
+    torch.testing.assert_close(host_prep.from_window_order(window, t, h, w, config.merge_kernel_size), x)
 
 
 @EACH_BUCKET
@@ -143,15 +145,15 @@ def test_prepare_host_inputs(config, tower, bucket):
 
     # Every per-row input shares the window order.
     cos, sin = host_prep.rope_cos_sin(config, h, w)
-    torch.testing.assert_close((inputs["cos"], inputs["sin"]), host_prep.rope_tables(config, h, w, rows))
+    torch.testing.assert_close((inputs["cos"], inputs["sin"]), host_prep.rope_tables(config, 1, h, w, rows))
     raster = {
         "patches": host_prep.patch_rows(config, pixels),
-        "pos_emb": host_prep.pos_embeds(tower.patch_embed.pos_emb.weight, h, w, config.pos_emb_interpolation_mode),
+        "pos_emb": host_fill.pos_embeds(tower.patch_embed.pos_emb.weight, h, w, config.pos_emb_interpolation_mode),
         "cos": cos,
         "sin": sin,
     }
     for key, value in raster.items():
-        torch.testing.assert_close(inputs[key][:n], host_prep.to_window_order(value, h, w, config.merge_kernel_size))
+        torch.testing.assert_close(inputs[key][:n], host_prep.to_window_order(value, 1, h, w, config.merge_kernel_size))
 
 
 @pytest.mark.parametrize("extra", [-1, 1], ids=["fewer", "more"])
@@ -187,18 +189,18 @@ def test_host_fill_matches_prepare_host_inputs(config, fill_weight, grid):
         host_fill.normalized_patches_into(from_pixels, pixels, config)
         assert torch.equal(from_pixels, want), f"normalized_patches_into, {dtype}"
         from_values = torch.zeros(n, config.padded_patch_dim, dtype=dtype)
-        host_fill.patch_values_into(from_values, pixel_values, h, w, config)
+        host_fill.patch_values_into(from_values, pixel_values, 1, h, w, config)
         assert torch.equal(from_values, want), f"patch_values_into, {dtype}"
-    pos = host_fill.PosEmbedTable(fill_weight, config).window_rows(h, w)
+    pos = host_fill.PosEmbedTable(fill_weight, config).window_rows(1, h, w)
     assert torch.equal(pos, expected["pos_emb"][:n])
     # The checkpoint loads bf16: it must take the batched path too, with the same values.
     bf16 = fill_weight.to(torch.bfloat16)
     table = host_fill.PosEmbedTable(bf16, config)
     want = host_prep.to_window_order(
-        host_prep.pos_embeds(bf16, h, w, config.pos_emb_interpolation_mode), h, w, config.merge_kernel_size
+        host_fill.pos_embeds(bf16, h, w, config.pos_emb_interpolation_mode), 1, h, w, config.merge_kernel_size
     )
-    assert table.batch is not None and torch.equal(table.window_rows(h, w), want.float())
-    cos, sin = host_fill.rope_window_rows(config, h, w)
+    assert table.batch is not None and torch.equal(table.window_rows(1, h, w), want.float())
+    cos, sin = host_fill.rope_window_rows(config, 1, h, w)
     assert torch.equal(cos, expected["cos"][:n]) and torch.equal(sin, expected["sin"][:n])
 
 
@@ -215,11 +217,11 @@ def test_host_fill_matches_prepare_host_inputs_for_video(config, fill_weight, gr
         assert expected["logical_n"] == n and expected["frames"] == t
         for dtype in (torch.bfloat16, torch.float32):
             from_values = torch.zeros(n, config.padded_patch_dim, dtype=dtype)
-            host_fill.patch_values_into(from_values, pixel_values, h, w, config, t)
+            host_fill.patch_values_into(from_values, pixel_values, t, h, w, config)
             assert torch.equal(from_values, expected["patches"][:n].to(dtype)), f"patch_values_into, {dtype}"
         table = host_fill.PosEmbedTable(weight, config)
-        assert torch.equal(table.window_rows(h, w, t), expected["pos_emb"][:n].float()), weight.dtype
-    cos, sin = host_fill.rope_window_rows(config, h, w, t)
+        assert torch.equal(table.window_rows(t, h, w), expected["pos_emb"][:n].float()), weight.dtype
+    cos, sin = host_fill.rope_window_rows(config, t, h, w)
     assert torch.equal(cos, expected["cos"][:n]) and torch.equal(sin, expected["sin"][:n])
 
 
@@ -247,6 +249,6 @@ def test_pos_embed_table_falls_back_for_other_weights(config):
     table = host_fill.PosEmbedTable(weight, config)
     assert table.batch is None
     expected = host_prep.to_window_order(
-        host_prep.pos_embeds(weight, 6, 20, config.pos_emb_interpolation_mode), 6, 20, config.merge_kernel_size
+        host_fill.pos_embeds(weight, 6, 20, config.pos_emb_interpolation_mode), 1, 6, 20, config.merge_kernel_size
     )
-    assert torch.equal(table.window_rows(6, 20), expected)
+    assert torch.equal(table.window_rows(1, 6, 20), expected)

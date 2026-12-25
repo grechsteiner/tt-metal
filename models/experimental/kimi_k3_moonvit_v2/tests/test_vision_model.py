@@ -45,17 +45,17 @@ from models.experimental.kimi_k3_moonvit_v2.tests.grids import (
     bucket_grid,
     grid_id,
 )
-from models.experimental.kimi_k3_moonvit_v2.tt.model_config import BUCKETS
+from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import BUCKETS
 
 
 PCC = 0.99
 RELATIVE_RMSE = 0.07
 
 
-def check_vision_model(mesh_device, sp_axis, num_links, config, reference, grid) -> None:
+def check_vision_model(mesh_device, config, reference, grid) -> None:
     """The model on the ring on random patches of `grid`, in every bucket that holds it, against the fp32 reference
     computed here. Every bucket runs and is logged before any failure is raised."""
-    tt = build_model(mesh_device, sp_axis, num_links, config, reference)
+    tt = build_model(mesh_device, config, reference)
     pixels, grid_thws = random_patches(config, grid)
     with torch.no_grad():
         (golden,) = to_fp32(copy.deepcopy(reference))(pixels.float(), grid_thws)
@@ -72,22 +72,22 @@ def check_vision_model(mesh_device, sp_axis, num_links, config, reference, grid)
 @RING
 @REAL
 @ATTENTION_GRIDS
-def test_vision_model(mesh_device, sp_axis, num_links, config, reference, grid):
-    check_vision_model(mesh_device, sp_axis, num_links, config, reference, grid)
+def test_vision_model(mesh_device, config, reference, grid):
+    check_vision_model(mesh_device, config, reference, grid)
 
 
 @RING
 @REAL
 @MODEL_VIDEO_GRIDS
-def test_vision_model_video(mesh_device, sp_axis, num_links, config, reference, grid):
-    check_vision_model(mesh_device, sp_axis, num_links, config, reference, grid)
+def test_vision_model_video(mesh_device, config, reference, grid):
+    check_vision_model(mesh_device, config, reference, grid)
 
 
 @RING
 @REAL
 @MODEL_SMALL_IMAGE_GRIDS
-def test_vision_model_small_image(mesh_device, sp_axis, num_links, config, reference, grid):
-    check_vision_model(mesh_device, sp_axis, num_links, config, reference, grid)
+def test_vision_model_small_image(mesh_device, config, reference, grid):
+    check_vision_model(mesh_device, config, reference, grid)
 
 
 # The cases of `test_replay_alternates_buckets`: in each, one grid per bucket (`grids.BUCKET_GRIDS`), of different
@@ -105,11 +105,11 @@ ALTERNATING_TURNS = [index for pair in itertools.product(range(len(BUCKETS)), re
 
 @RING_TRACE
 @REAL
-def test_replay_alternates_buckets(mesh_device, sp_axis, num_links, config, reference):
+def test_replay_alternates_buckets(mesh_device, config, reference):
     """Replays of the buckets in turn, with the inputs of each written once before them: every replay must give
     that grid's untraced output exactly, so no replay writes over another bucket's inputs, gather buffers or traces.
     """
-    tt = build_model(mesh_device, sp_axis, num_links, config, reference)
+    tt = build_model(mesh_device, config, reference)
     cases = []
     for grids in ALTERNATING_GRIDS:
         case = []

@@ -22,13 +22,15 @@ from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import checkpoi
 from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
 from models.experimental.kimi_k3_moonvit_v2.service.media import KIND_OF, KimiK3Media
 from models.experimental.kimi_k3_moonvit_v2.tests.common import (
-    MEDIA_CONFIG,
     REAL,
     RING_TRACE,
     SIMULATOR,
     assert_quality,
     assert_same_as_untraced,
     quality,
+)
+from models.experimental.kimi_k3_moonvit_v2.tests.media_helpers import (
+    MEDIA_CONFIG,
     random_array,
     video_segments,
     write_synthetic_tokenizer,
@@ -36,7 +38,7 @@ from models.experimental.kimi_k3_moonvit_v2.tests.common import (
 from models.experimental.kimi_k3_moonvit_v2.tests.goldens import to_fp32
 from models.experimental.kimi_k3_moonvit_v2.tests.grids import SERVICE_INPUTS, SERVICE_VIDEO_FPS, bucket_grid
 from models.experimental.kimi_k3_moonvit_v2.tt.image_prep import pixels_to_patches
-from models.experimental.kimi_k3_moonvit_v2.tt.model_config import BUCKETS
+from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import BUCKETS
 
 # Relative RMSE of a video chunk against the fp32 reference, or the bf16 reference's own if that is larger.
 VIDEO_RELATIVE_RMSE = 0.10
@@ -89,7 +91,7 @@ def untraced_gather(media: KimiK3Media, pixels: np.ndarray, n_tokens: int) -> to
 
 @RING_TRACE
 @REAL
-def test_load_encode_close(mesh_device, sp_axis, num_links, reference, expect_error):
+def test_load_encode_close(mesh_device, reference, expect_error):
     """Load, encode images of every bucket, close, then all of it again on the same mesh, with the same values."""
     media, weights_path = build_media()
     golden_model = to_fp32(copy.deepcopy(reference))
@@ -148,7 +150,7 @@ def test_load_encode_close(mesh_device, sp_axis, num_links, reference, expect_er
 
 @RING_TRACE
 @REAL
-def test_encode_video(mesh_device, sp_axis, num_links, reference):
+def test_encode_video(mesh_device, reference):
     """Videos between images, as the service sends them (plan_video, prepare_video_segment on each segment, then
     encode): each segment's stored value matches the untraced forward on its frames bit for bit and the fp32
     reference, segments of every frame count, and an image after the videos gives the value it gave before them."""
@@ -191,7 +193,7 @@ def test_encode_video(mesh_device, sp_axis, num_links, reference):
 
 
 @SIMULATOR
-def test_load_rejects_one_chip(mesh_device, sp_axis, tmp_path, expect_error):
+def test_load_rejects_one_chip(mesh_device, tmp_path, expect_error):
     config = write_synthetic_tokenizer(tmp_path)
     media = KimiK3Media(config, weights_path=str(tmp_path))
     with expect_error(ValueError, r"sp factor 4 != mesh axis 1 size \(1, 1\)"):

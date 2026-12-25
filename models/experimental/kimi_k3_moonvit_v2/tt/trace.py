@@ -168,7 +168,7 @@ class ModelTraces:
         bucket.traces.encoder._execute()
         bucket.traces.merge_and_project[frames]._execute()
 
-    def replay(self, bucket: Bucket, frames: int = 1) -> ttnn.Tensor:
+    def replay(self, bucket: Bucket, frames: int) -> ttnn.Tensor:
         """`forward` on the current inputs of `bucket`, a grid of `frames` frames, and wait for it: the bucket's encoder
         trace, then its merge-and-project trace of `frames`. Takes what `prepare_inputs` / `prepare_image` return.
         Returns the second trace's output, bf16 [1, 1, S/(4*frames*sp), C] row major, valid until the next replay."""

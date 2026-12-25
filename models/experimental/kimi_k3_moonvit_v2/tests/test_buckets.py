@@ -13,7 +13,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from models.experimental.kimi_k3_moonvit_v2.tests.common import SAMPLED_ROWS_PER_CHIP, MeshRows, sampled_rows
+from models.experimental.kimi_k3_moonvit_v2.tests.common import ChipRows
+from models.experimental.kimi_k3_moonvit_v2.tests.ring_layer import SAMPLED_ROWS_PER_CHIP, sampled_rows
 from models.experimental.kimi_k3_moonvit_v2.tests.grids import (
     BUCKET_GRIDS,
     BUCKET_IMAGES,
@@ -27,20 +28,19 @@ from models.experimental.kimi_k3_moonvit_v2.tests.grids import (
 )
 from models.experimental.kimi_k3_moonvit_v2.tt.ccl import ParallelFactor
 from models.experimental.kimi_k3_moonvit_v2.tt.image_prep import resize_plan
-from models.experimental.kimi_k3_moonvit_v2.tt.model_config import (
+from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import (
     ALL_FRAME_COUNTS,
     BUCKETS,
     MEDIUM_BUCKET_LENGTH,
-    RING_MAX_PATCHES,
+    LONG_BUCKET_LENGTH,
     RING_SIZE,
     SHORT_BUCKET_LENGTH,
     BucketConfig,
     bucket_length_multiple,
     check_buckets,
-    check_grid,
-    resolve_parallel,
     select_bucket,
 )
+from models.experimental.kimi_k3_moonvit_v2.tt.model_config import check_grid, resolve_parallel
 from models.experimental.kimi_k3_moonvit_v2.tt.video_prep import plan_video
 
 OP_CONFIGS = BUCKETS[0].op_configs
@@ -62,7 +62,7 @@ def grids_around(t: int, padded_length: int, max_side: int) -> tuple[tuple[int, 
 @EACH_FRAME_COUNT
 @pytest.mark.parametrize(
     "padded_length, next_length",
-    [(SHORT_BUCKET_LENGTH, MEDIUM_BUCKET_LENGTH), (MEDIUM_BUCKET_LENGTH, RING_MAX_PATCHES)],
+    [(SHORT_BUCKET_LENGTH, MEDIUM_BUCKET_LENGTH), (MEDIUM_BUCKET_LENGTH, LONG_BUCKET_LENGTH)],
 )
 def test_select_bucket_at_a_buckets_length(config, padded_length, next_length, t):
     under, exact, over = grids_around(t, padded_length, config.max_side_patches)
@@ -96,7 +96,7 @@ def test_service_inputs_go_to_the_short_bucket(config):
 
 def test_full_size_images_go_to_the_longest_bucket(config):
     for name, (h, w) in FULL_SIZE_IMAGES.items():
-        assert select_bucket(config, 1, h, w).padded_length == RING_MAX_PATCHES, name
+        assert select_bucket(config, 1, h, w).padded_length == LONG_BUCKET_LENGTH, name
 
 
 @EACH_BUCKET
@@ -113,7 +113,7 @@ def test_bucket_images_are_what_their_names_say(config, bucket, size):
     are what its name promises."""
     (grid,) = bucket_grid(bucket, size)
     _, h, w = check_grid(torch.tensor([grid]), config)
-    chip = MeshRows(h * w, bucket.padded_length, None)
+    chip = ChipRows(h * w, bucket.padded_length)
     real = chip.real_slice.stop - chip.real_slice.start
     last_chip = bucket.padded_length - chip.share
     if size in ("full", "max_side"):
@@ -181,14 +181,14 @@ def test_rejects_chunks_that_are_not_whole_tiles(config, expect_error, name):
 
 
 def test_check_buckets_rejects(config, expect_error):
-    longest = BucketConfig(RING_MAX_PATCHES, OP_CONFIGS)
+    longest = BucketConfig(LONG_BUCKET_LENGTH, OP_CONFIGS)
     with expect_error(ValueError, "two buckets of the same length"):
         check_buckets(dataclasses.replace(config, buckets=(longest, longest)))
     # Every frame count needs a bucket for its largest grid.
     with expect_error(ValueError, "patches of 3-frame grids: the longest that serves them has 6144 rows"):
         buckets = (
             BucketConfig(SHORT_BUCKET_LENGTH, OP_CONFIGS),
-            BucketConfig(RING_MAX_PATCHES, OP_CONFIGS, frame_counts=(1, 2, 4)),
+            BucketConfig(LONG_BUCKET_LENGTH, OP_CONFIGS, frame_counts=(1, 2, 4)),
         )
         check_buckets(dataclasses.replace(config, buckets=buckets))
 
@@ -196,6 +196,9 @@ def test_check_buckets_rejects(config, expect_error):
 @pytest.mark.parametrize("frame_counts", [(), (0, 1), (1, 5), (1, 1)], ids=str)
 def test_check_buckets_rejects_frame_counts(config, expect_error, frame_counts):
     """No frame count, one outside 1 to `pos_emb_time`, or one given twice."""
-    buckets = (BucketConfig(SHORT_BUCKET_LENGTH, OP_CONFIGS, frame_counts), BucketConfig(RING_MAX_PATCHES, OP_CONFIGS))
+    buckets = (
+        BucketConfig(SHORT_BUCKET_LENGTH, OP_CONFIGS, frame_counts),
+        BucketConfig(LONG_BUCKET_LENGTH, OP_CONFIGS),
+    )
     with expect_error(ValueError, "of the 6144-row bucket: expected one or more distinct counts from 1 to 4"):
         check_buckets(dataclasses.replace(config, buckets=buckets))

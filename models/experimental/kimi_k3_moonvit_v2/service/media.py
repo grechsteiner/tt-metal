@@ -17,9 +17,9 @@ the resize: a frame is resized to a quarter of an image's patches, so the item c
 the shape of its pixels.
 
 The encoder runs on a (1, 4) ring of Blackhole chips, since attention is ring attention. Every grid is padded to the
-rows of the shortest bucket that holds it, 6,144, 24,576 or 73,728 (`tt/model_config.py:BUCKETS`), and `logical_n` is a device
-tensor, so one encoder trace per bucket (patch embed through the final norm, `TT_MoonViT_Vision_Model.encode`), captured
-in `load`, serves every size in it. The merger and projector (`merge_and_project`) depend on the grid's frame count t, 1
+rows of the shortest bucket that holds it, 6,144, 24,576 or 73,728 (`tt/bucket_config.py:BUCKETS`), and `logical_n` is a
+device tensor, so one encoder trace per bucket (patch embed through the final norm,
+`TT_MoonViT_Vision_Model.encode`), captured in `load`, serves every size in it. The merger and projector (`merge_and_project`) depend on the grid's frame count t, 1
 for an image and up to `pos_emb_time` for a video segment, so `load` captures one small merge-and-project trace per
 bucket and t, each reading its bucket's encoder trace's output; encode replays the encoder trace of the item's bucket,
 then its merge-and-project trace of the item's t (`tt/trace.py:ModelTraces`). Only the encoder traces have collectives
@@ -59,7 +59,8 @@ from models.common.video_info import VideoInfo
 from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import CHECKPOINT_ENV
 from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
 from models.experimental.kimi_k3_moonvit_v2.tt.image_prep import resize_array, resize_image
-from models.experimental.kimi_k3_moonvit_v2.tt.model_config import RING_SIZE, MoonViTConfig
+from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import RING_SIZE
+from models.experimental.kimi_k3_moonvit_v2.tt.model_config import MoonViTConfig
 from models.experimental.kimi_k3_moonvit_v2.tt.video_prep import KimiK3VideoSegment, plan_segments, segment_frames
 
 if TYPE_CHECKING:
@@ -68,8 +69,6 @@ if TYPE_CHECKING:
     from models.experimental.kimi_k3_moonvit_v2.tt.trace import ModelTraces
     from models.experimental.kimi_k3_moonvit_v2.tt.vision_model import TT_MoonViT_Vision_Model
 
-# The ring is along mesh axis 1.
-SP_AXIS = 1
 TOKENIZER_FILES = ("tiktoken.model", "tokenizer_config.json")
 RESERVED_SPECIAL_TOKENS = 256
 PAT_STR = "|".join(
@@ -387,6 +386,7 @@ class KimiK3Media:
         import ttnn
         from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import load_vision_state_dict
         from models.experimental.kimi_k3_moonvit_v2.tt.ccl import (
+            RING_MESH_AXIS,
             RING_NUM_LINKS,
             TT_CCL,
             ParallelFactor,
@@ -400,9 +400,12 @@ class KimiK3Media:
         try:
             ccl = TT_CCL(mesh_device, num_links=RING_NUM_LINKS, topology=ttnn.Topology.Ring)
             model = self._model = TT_MoonViT_Vision_Model(
-                self.config, mesh_device=mesh_device, sequence_parallel=ParallelFactor(RING_SIZE, SP_AXIS), ccl=ccl
+                self.config,
+                mesh_device=mesh_device,
+                sequence_parallel=ParallelFactor(RING_SIZE, RING_MESH_AXIS),
+                ccl=ccl,
             )
-            check_ring(mesh_device, SP_AXIS)
+            check_ring(mesh_device, RING_MESH_AXIS)
             load_cached(model, options.get("cache_dir"), lambda: load_vision_state_dict(weights_path))
             # Allocates every bucket's inputs before any capture. They are written in place on every call, so the traces
             # replay any other grid. merge_and_project untilizes on the chips, inside its trace, so the replay's output

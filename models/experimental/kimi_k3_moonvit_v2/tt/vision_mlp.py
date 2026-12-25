@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import ttnn
 
+from .bucket_config import OpConfigs
 from .linear import Linear
-from .model_config import MoonViTConfig, OpConfigs
+from .model_config import MoonViTConfig
 from .module import Module
 
 

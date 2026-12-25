@@ -10,7 +10,7 @@ the merger and the projector after it (`merge_and_project`), so it maps image pa
 
 One still image or one video chunk (up to `pos_emb_time` frames of one size) per call. Its patches are put in
 window order and padded on the host to the rows of the shortest bucket that holds it (`config.buckets`,
-`bucket.Bucket`; the values are `host_prep.prepare_host_inputs`', built fast by `host_fill`), written split along
+`bucket.Bucket`; the values are `tests.host_prep.prepare_host_inputs`', built fast by `host_fill`), written split along
 `sp_axis` into the bucket's device inputs, allocated once (`DeviceInput`, so a trace can replay them), run through
 the tower, merger and projector, and gathered back with the padding dropped. The merged tokens come out in the
 reference's order. Weights are replicated and activations are DRAM interleaved.
@@ -26,19 +26,12 @@ import torch
 
 import ttnn
 
-from . import host_fill, host_prep
+from . import host_fill
 from .bucket import Bucket
+from .bucket_config import OpConfigs, check_buckets, select_bucket
 from .ccl import ParallelFactor, TT_CCL, ccl_slot_for_layer
-from .image_prep import check_pixels
-from .model_config import (
-    MoonViTConfig,
-    OpConfigs,
-    VisionParallel,
-    check_buckets,
-    compute_kernel_config,
-    resolve_parallel,
-    select_bucket,
-)
+from .image_prep import check_pixel_values, check_pixels
+from .model_config import MoonViTConfig, VisionParallel, compute_kernel_config, resolve_parallel
 from .module import Module, ModuleList
 from .patch_embed import TT_Patch_Embed
 from .patch_merger import TT_Patch_Merger
@@ -186,15 +179,15 @@ class TT_MoonViT_Vision_Model(Module):
     ) -> tuple[Bucket, int]:
         """Write the inputs of one image or one video chunk of t frames into the shortest bucket that holds it, or into
         `bucket`, split along `sp_axis`, into the same device tensors of that bucket on every call: the values of
-        `host_prep.prepare_host_inputs`, built only for the grid's rows (`host_fill`) and written into the staging
+        `tests.host_prep.prepare_host_inputs`, built only for the grid's rows (`host_fill`) and written into the staging
         buffers of the `DeviceInput`s, whose padding rows stay zero.
 
         Returns the arguments of `forward`: the bucket, which now holds the inputs (`Bucket.encoder_inputs`), and t."""
         weight = self._pos_emb_weight()
-        t, h, w = host_prep.check_pixel_values(pixel_values, grid_thws, self.config)
+        t, h, w = check_pixel_values(pixel_values, grid_thws, self.config)
         bucket = self._bucket_for(t, h, w, bucket)
         bucket.patches.fill_rows(
-            t * h * w, lambda rows: host_fill.patch_values_into(rows, pixel_values, h, w, self.config, t)
+            t * h * w, lambda rows: host_fill.patch_values_into(rows, pixel_values, t, h, w, self.config)
         )
         bucket.write_grid(t, h, w, weight)
         return bucket, t
@@ -317,7 +310,7 @@ class TT_MoonViT_Vision_Model(Module):
         per t (`trace.py:ModelTraces`)."""
         return self.vision_tower.encode(**bucket.encoder_inputs())
 
-    def merge_and_project(self, encoded: ttnn.Tensor, bucket: Bucket, frames: int = 1) -> ttnn.Tensor:
+    def merge_and_project(self, encoded: ttnn.Tensor, bucket: Bucket, frames: int) -> ttnn.Tensor:
         """The rest of `forward`, for a grid of `frames` frames: merger, projector and the untilize -> bf16
         [1, 1, S/(4*frames*sp), C], row major. Reads `encoded` (`encode`'s output for `bucket`) and leaves it
         allocated: the caller owns it. `frames` is part of the op sequence: a trace serves one value of it."""
@@ -328,7 +321,7 @@ class TT_MoonViT_Vision_Model(Module):
         ttnn.deallocate(out)
         return rows
 
-    def forward(self, bucket: Bucket, frames: int = 1) -> ttnn.Tensor:
+    def forward(self, bucket: Bucket, frames: int) -> ttnn.Tensor:
         """`encode` then `merge_and_project` on the inputs `bucket` holds, a grid of `frames` frames -> bf16
         [1, 1, S/(4*frames*sp), C], row major: one token per 2x2 window, averaged over the `frames` frames. Untilized
         on the chips, since the output always goes to the host: inside a trace, so `read_output` copies plain rows with

@@ -6,32 +6,26 @@
 
 from __future__ import annotations
 
-import base64
-import copy
 import dataclasses
-import json
 import os
 import time
-from fractions import Fraction
-from pathlib import Path
 
-import numpy as np
 import pytest
 import torch
 from loguru import logger
 
 import ttnn
 from models.common.utility_functions import comp_pcc
-from models.common.video_info import VideoInfo
 from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import (
     CHECKPOINT_ENV,
     checkpoint_path,
     load_vision_state_dict,
 )
 from models.experimental.kimi_k3_moonvit_v2.reference.kimi_k3_vision import KimiK3VisionModel, load_vision_config
-from models.experimental.kimi_k3_moonvit_v2.tt import host_prep
+from models.experimental.kimi_k3_moonvit_v2.tests import host_prep
 from models.experimental.kimi_k3_moonvit_v2.tt.ccl import (
     RING_FABRIC_CONFIG,
+    RING_MESH_AXIS,
     RING_NUM_LINKS,
     ParallelFactor,
     TT_CCL,
@@ -39,14 +33,8 @@ from models.experimental.kimi_k3_moonvit_v2.tt.ccl import (
 )
 from models.experimental.kimi_k3_moonvit_v2.tt.device_input import sp_mesh_mapper
 from models.experimental.kimi_k3_moonvit_v2.tt.bucket import Bucket
-from models.experimental.kimi_k3_moonvit_v2.tt.model_config import (
-    RING_SIZE,
-    BucketConfig,
-    MoonViTConfig,
-    compute_kernel_config,
-    resolve_parallel,
-)
-from models.experimental.kimi_k3_moonvit_v2.tt.rope import TT_Rope
+from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import RING_SIZE
+from models.experimental.kimi_k3_moonvit_v2.tt.model_config import MoonViTConfig
 from models.experimental.kimi_k3_moonvit_v2.tt.trace import TRACE_REGION_SIZE
 from models.experimental.kimi_k3_moonvit_v2.tt.trace import ModelTraces as _ModelTraces
 from models.experimental.kimi_k3_moonvit_v2.tt.trace import Trace as _Trace
@@ -87,53 +75,10 @@ SAMPLED_LAYERS = pytest.mark.parametrize("layer", _sampled_layers(), ids=layer_i
 # Every layer, whatever $MOONVIT_TEST_LAYER says.
 ALL_LAYERS = pytest.mark.parametrize("layer", range(NUM_LAYERS), ids=layer_id)
 
-# Query rows per chip whose output the attention and block tests with real rows on every chip check
-# (`grids.BUCKET_IMAGES_ON_EVERY_CHIP`).
-SAMPLED_ROWS_PER_CHIP = 256
 
-
-def sampled_rows(n: int, rows: int, per_chip: int = SAMPLED_ROWS_PER_CHIP, seed: int = 0) -> list[torch.Tensor]:
-    """Per ring chip, sorted window-order indices of `per_chip` of the real rows it holds, for `n` real
-    rows padded to `rows`: its first and last `per_chip // 4` real rows (where the image ends inside a
-    tile on the last chip, the rows before the padding) and the rest drawn between them. A chip with
-    fewer real rows gives all of them; one with none, an empty tensor."""
-    share = rows // RING_SIZE
-    edge = per_chip // 4
-    generator = torch.Generator().manual_seed(seed)
-    chips = []
-    for chip in range(RING_SIZE):
-        real = torch.arange(chip * share, min((chip + 1) * share, n))
-        if len(real) <= per_chip:
-            chips.append(real)
-            continue
-        middle = real[edge:-edge]
-        drawn = middle[torch.randperm(len(middle), generator=generator)[: per_chip - 2 * edge]]
-        chips.append(torch.cat([real[:edge], drawn, real[-edge:]]).sort().values)
-    return chips
-
-
-def _label(label: str) -> str:
+def running_label(label: str) -> str:
     """`label`, or the running test's id when it is empty."""
     return label or os.environ.get("PYTEST_CURRENT_TEST", "quality").split(" ")[0]
-
-
-def assert_quality_per_chip(
-    golden: torch.Tensor,
-    actual: torch.Tensor,
-    chips: list[torch.Tensor],
-    pcc: float = 0.99,
-    relative_rmse: float | None = None,
-    label: str = "",
-) -> None:
-    """`assert_quality` on each chip's rows (`chips`, as `sampled_rows` gives them) of `golden` and
-    `actual`, both window order. Every chip is checked and logged before any failure is raised, so a
-    wrong chip cannot hide behind three right ones."""
-    label = _label(label)
-    parts = []
-    for chip, rows in enumerate(chips):
-        assert len(rows), f"{label}: chip {chip} holds no real rows"
-        parts.append((f"chip {chip} ({len(rows)} rows)", golden[rows], actual[rows]))
-    assert_quality_parts(parts, pcc, relative_rmse, label)
 
 
 def assert_quality_parts(
@@ -157,28 +102,24 @@ GALAXY_SHAPE = (8, RING_SIZE)
 RING_FABRIC = {"fabric_config": RING_FABRIC_CONFIG, "fabric_router_config": ring_fabric_router_config()}
 
 
-def mesh_params(
-    shape: tuple[int, int], sp_axis: int | None, device_params: dict, id: str, num_links: int | None = None
-):
-    """Run a test on one mesh: parametrizes `mesh_device`, `sp_axis` and `device_params`, and `num_links` if given."""
-    names, values = ["mesh_device", "sp_axis", "device_params"], [shape, sp_axis, device_params]
-    if num_links is not None:
-        names.append("num_links")
-        values.append(num_links)
-    return pytest.mark.parametrize(names, [pytest.param(*values, id=id)], indirect=["mesh_device", "device_params"])
+def mesh_params(shape: tuple[int, int], device_params: dict, id: str):
+    """Run a test on one mesh: parametrizes `mesh_device` and `device_params`."""
+    return pytest.mark.parametrize(
+        ("mesh_device", "device_params"), [pytest.param(shape, device_params, id=id)], indirect=True
+    )
 
 
 def ring_params(**device_params):
-    """The ring, with `device_params` added to its fabric config; also parametrizes `num_links`."""
-    return mesh_params((1, RING_SIZE), 1, {**RING_FABRIC, **device_params}, "ring1x4", num_links=RING_NUM_LINKS)
+    """The ring, with `device_params` added to its fabric config."""
+    return mesh_params((1, RING_SIZE), {**RING_FABRIC, **device_params}, "ring1x4")
 
 
 # Attention needs the ring, so only tests with attention in them use it. Parts that work on each row
 # alone run on one P150, standing in for one chip of the ring: it runs that chip's quarter of the
-# padded sequence (`device_config`, `MeshRows`), never the whole of it.
+# padded sequence (`one_chip_config`, `ChipRows`), never the whole of it.
 RING = ring_params()
 RING_TRACE = ring_params(trace_region_size=TRACE_REGION_SIZE)
-P150 = mesh_params((1, 1), None, {}, "p150")
+P150 = mesh_params((1, 1), {}, "p150")
 
 # Untimed replays, then timed ones (`Trace.time_replays`).
 TRACE_WARMUP = 2
@@ -198,28 +139,26 @@ def SIMULATOR(test):
     return P150(getattr(pytest.mark, SIMULATOR_MARK)(test))
 
 
-def device_config(config: MoonViTConfig, sp_axis: int | None) -> MoonViTConfig:
-    """The config the TT modules build with. On one P150 (`sp_axis` None) every bucket is one ring chip's
+def one_chip_config(config: MoonViTConfig) -> MoonViTConfig:
+    """The config the TT modules build with on one P150: every bucket is one ring chip's
     share of it, `padded_length / RING_SIZE` rows, so the chip sees the shapes a ring chip sees. Host
-    prep and `check_grid` keep the full config: the input is the ring's, and `MeshRows` cuts the
+    prep and `check_grid` keep the full config: the input is the ring's, and `ChipRows` cuts the
     chip's quarter from it."""
-    if sp_axis is not None:
-        return config
     buckets = tuple(
         dataclasses.replace(bucket, padded_length=bucket.padded_length // RING_SIZE) for bucket in config.buckets
     )
     return dataclasses.replace(config, max_patches=config.max_patches // RING_SIZE, buckets=buckets)
 
 
-def ring_parallel(mesh_device, sp_axis: int, num_links: int) -> tuple[ParallelFactor, TT_CCL]:
+def ring_parallel(mesh_device) -> tuple[ParallelFactor, TT_CCL]:
     """The ring's `(sequence_parallel, ccl)` for `resolve_parallel`."""
-    sp_factor = tuple(mesh_device.shape)[sp_axis]
-    return ParallelFactor(sp_factor, sp_axis), TT_CCL(mesh_device, num_links=num_links, topology=ttnn.Topology.Ring)
+    ccl = TT_CCL(mesh_device, num_links=RING_NUM_LINKS, topology=ttnn.Topology.Ring)
+    return ParallelFactor(RING_SIZE, RING_MESH_AXIS), ccl
 
 
-def build_model(mesh_device, sp_axis, num_links, config, reference) -> TT_MoonViT_Vision_Model:
+def build_model(mesh_device, config, reference) -> TT_MoonViT_Vision_Model:
     """The full model on the ring, with `reference`'s weights."""
-    sequence_parallel, ccl = ring_parallel(mesh_device, sp_axis, num_links)
+    sequence_parallel, ccl = ring_parallel(mesh_device)
     tt = TT_MoonViT_Vision_Model(config, mesh_device=mesh_device, sequence_parallel=sequence_parallel, ccl=ccl)
     tt.load_torch_state_dict(reference.state_dict())
     return tt
@@ -282,7 +221,7 @@ def assert_quality(
 
     CCC and the largest element differences are logged, not asserted. `relative_rmse=None` logs it without asserting
     it."""
-    label = _label(label)
+    label = running_label(label)
     q = quality(golden, actual)
     logger.info(f"{label}: {format_quality(q)}")
     failures = quality_failures(q, pcc, relative_rmse)
@@ -339,26 +278,27 @@ def reference_rope(reference, grid_thws: torch.Tensor) -> tuple[torch.Tensor, to
     return cu_seqlens, max_seqlen, rope_freqs_cis
 
 
-def sp_shard(
-    x: torch.Tensor, mesh_device, sp_axis: int | None, rows: int, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT
-) -> ttnn.Tensor:
+def _sp_axis(mesh_device) -> int | None:
+    """The mesh axis the sequence is split along: the ring's, or None on one chip."""
+    return RING_MESH_AXIS if tuple(mesh_device.shape)[RING_MESH_AXIS] > 1 else None
+
+
+def sp_shard(x: torch.Tensor, mesh_device, rows: int, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT) -> ttnn.Tensor:
     """(L, C) or (H, L, C) on the host -> [1, 1 or H, rows, C] `dtype` on device, zero-padded to `rows`,
-    split along `sp_axis`, or replicated when `sp_axis` is None. fp32 for the encoder's residual stream
+    split along the ring, or whole on one chip. fp32 for the encoder's residual stream
     (block inputs) and the position embeddings added into it; row major for the patches, which the
     patch embed tiles on device."""
     x = x if x.ndim == 3 else x[None]
     if x.shape[-2] > rows:
         raise ValueError(f"{x.shape[-2]} rows do not fit the padded length {rows}")
     padded = torch.nn.functional.pad(x, (0, 0, 0, rows - x.shape[-2]))[None]
-    mapper = sp_mesh_mapper(mesh_device, sp_axis)
+    mapper = sp_mesh_mapper(mesh_device, _sp_axis(mesh_device))
     return ttnn.from_torch(padded, device=mesh_device, dtype=dtype, layout=layout, mesh_mapper=mapper)
 
 
-def sp_gather(x: ttnn.Tensor, mesh_device, sp_axis: int | None, logical_n: int) -> torch.Tensor:
-    """The inverse of `sp_shard`: -> (logical_n, C), or (H, logical_n, C) when H > 1.
-
-    Replicas are stacked on dim 0 and the first is kept.
-    """
+def sp_gather(x: ttnn.Tensor, mesh_device, logical_n: int) -> torch.Tensor:
+    """The inverse of `sp_shard`: -> (logical_n, C), or (H, logical_n, C) when H > 1."""
+    sp_axis = _sp_axis(mesh_device)
     if sp_axis is None:
         composer = ttnn.ConcatMeshToTensor(mesh_device, dim=0)
     else:
@@ -382,54 +322,51 @@ def logical_length_tensor(mesh_device, n: int) -> ttnn.Tensor:
 
 
 @dataclasses.dataclass(frozen=True)
-class MeshRows:
-    """The rows of one padded sequence that the mesh under test holds: `n` real rows padded to `rows`,
+class ChipRows:
+    """The rows of one padded sequence that the one chip under test holds: `n` real rows padded to `rows`,
     the ring's length, in the order the ring splits them (window order for patches in the model).
 
-    On the ring (`sp_axis` set) that is every row. On one chip (`sp_axis` None) it is one ring chip's
-    quarter, `rows // RING_SIZE` rows: the last chip that holds real rows, so the quarter has real rows
-    and, unless the image fills the padded length, the padding after them, as that ring chip has.
+    They are one ring chip's quarter, `rows // RING_SIZE` rows: the last chip that holds real rows, so the
+    quarter has real rows and, unless the image fills the padded length, the padding after them, as that
+    ring chip has.
 
     Host tensors have their rows on dim 0, real (`n`) or already padded (`rows`).
     """
 
     n: int
     rows: int
-    sp_axis: int | None
 
     @property
     def share(self) -> int:
-        """Padded rows on the mesh."""
-        return self.rows if self.sp_axis is not None else self.rows // RING_SIZE
+        """Padded rows on the chip."""
+        return self.rows // RING_SIZE
 
     @property
     def start(self) -> int:
-        """The first padded row on the mesh."""
-        if self.sp_axis is not None:
-            return 0
+        """The first padded row on the chip."""
         return min((self.n - 1) // self.share, RING_SIZE - 1) * self.share
 
     @property
     def real_slice(self) -> slice:
-        """The real rows on the mesh."""
+        """The real rows on the chip."""
         return slice(self.start, min(self.start + self.share, self.n))
 
     def real_rows(self, x: torch.Tensor) -> torch.Tensor:
-        """The real rows on the mesh: the rows of a golden to compare with `gather`."""
+        """The real rows on the chip: the rows of a golden to compare with `gather`."""
         return x[self.real_slice]
 
     def padded_rows(self, x: torch.Tensor) -> torch.Tensor:
-        """`x` zero-padded to `rows`, then the `share` rows on the mesh."""
+        """`x` zero-padded to `rows`, then the `share` rows on the chip."""
         return host_prep.pad_rows(x, self.rows)[self.start : self.start + self.share]
 
     def shard(self, x: torch.Tensor, mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT) -> ttnn.Tensor:
-        """(L, C) or (L, H, C) on the host -> the mesh's rows on device, [1, 1 or H, share/sp, C]."""
+        """(L, C) or (L, H, C) on the host -> the chip's rows on device, [1, 1 or H, share, C]."""
         x = self.padded_rows(x)
-        return sp_shard(x if x.ndim == 2 else x.transpose(0, 1), mesh_device, self.sp_axis, self.share, dtype, layout)
+        return sp_shard(x if x.ndim == 2 else x.transpose(0, 1), mesh_device, self.share, dtype, layout)
 
     def gather(self, x: ttnn.Tensor, mesh_device) -> torch.Tensor:
         """The inverse of `shard` with the padding dropped: -> (real rows, C) or (real rows, H, C)."""
-        out = sp_gather(x, mesh_device, self.sp_axis, self.real_slice.stop - self.real_slice.start)
+        out = sp_gather(x, mesh_device, self.real_slice.stop - self.real_slice.start)
         return out if out.ndim == 2 else out.transpose(0, 1)
 
 
@@ -468,7 +405,7 @@ class ModelTraces(_ModelTraces):
         self,
         label: str,
         bucket: Bucket,
-        frames: int = 1,
+        frames: int,
         iterations: int = TRACE_ITERATIONS,
         warmup: int = TRACE_WARMUP,
     ) -> float:
@@ -483,125 +420,9 @@ class ModelTraces(_ModelTraces):
         return time_executions(self.mesh_device, bucket.traces.encoder._execute, label, iterations, warmup)
 
 
-def check_ring_layer(
-    mesh_device,
-    sp_axis: int,
-    num_links: int,
-    config: MoonViTConfig,
-    reference,
-    layer: int,
-    bucket: BucketConfig,
-    grid: list[tuple[int, int, int]],
-    *,
-    tt_class,
-    reference_call,
-    state_prefixes: tuple[str, ...] | None = None,
-    input_dtype=ttnn.bfloat16,
-    kernel_config=compute_kernel_config,
-    relative_rmse: float,
-    real_rows_from_each_chip: bool,
-) -> None:
-    """`tt_class` (built like `TT_Vision_Attention` with `kernel_config(mesh_device)`, loaded from encoder
-    block `layer`, only the keys starting with `state_prefixes` when given) on the ring against
-    `reference_call(block, x, cu_seqlens, max_seqlen, rope_freqs_cis)`. The device runs window-ordered rows, padded to
-    `bucket`'s length, with its op configs.
-
-    The golden is the fp32 block (`goldens.to_fp32`): by default over every row, compared as a whole in raster order;
-    with `real_rows_from_each_chip` (an image with real rows on every chip of the bucket) over `sampled_rows` of each
-    chip only, each against every key (`goldens.use_sampled_attention`), and each chip's rows are checked on their
-    own."""
-    # Imported here: goldens.py imports this module.
-    from models.experimental.kimi_k3_moonvit_v2.tests.goldens import to_fp32, use_sampled_attention
-
-    parallel = resolve_parallel(mesh_device, *ring_parallel(mesh_device, sp_axis, num_links), config)
-    tt = tt_class(config, mesh_device=mesh_device, parallel=parallel, compute_kernel_config=kernel_config(mesh_device))
-    block = reference.vision_tower.encoder.blocks[layer]
-    state = block.state_dict()
-    if state_prefixes is not None:
-        state = {k: v for k, v in state.items() if k.startswith(state_prefixes)}
-    tt.load_torch_state_dict(state)
-
-    ((_, h, w),) = grid
-    kernel = config.merge_kernel_size
-    x = random_tensor(h * w, config.hidden_size)
-    golden_inputs = (to_fp32(copy.deepcopy(block)), x.float(), *reference_rope(reference, torch.tensor(grid)))
-    if real_rows_from_each_chip:
-        chips = sampled_rows(h * w, bucket.padded_length)
-        query_rows = host_prep.window_order(h, w, kernel)[torch.cat(chips)].sort().values
-        with torch.no_grad(), use_sampled_attention(query_rows):
-            golden = reference_call(*golden_inputs)
-    else:
-        with torch.no_grad():
-            golden = reference_call(*golden_inputs)
-
-    tt_rope = TT_Rope(config, padded_length=bucket.padded_length, mesh_device=mesh_device, parallel=parallel)
-    rope = tt_rope.write(*host_prep.rope_tables(config, h, w, bucket.padded_length))
-    x_window = host_prep.to_window_order(x, h, w, kernel)
-    logical_n = logical_length_tensor(mesh_device, h * w)
-    x_device = sp_shard(x_window, mesh_device, sp_axis, bucket.padded_length, input_dtype)
-    out = tt(x_device, rope, logical_n, bucket.op_configs)
-    out = sp_gather(out, mesh_device, sp_axis, h * w)
-    if real_rows_from_each_chip:
-        golden = host_prep.to_window_order(golden, h, w, kernel)
-        assert_quality_per_chip(golden, out, chips, relative_rmse=relative_rmse)
-    else:
-        assert_quality(golden, host_prep.from_window_order(out, h, w, kernel), relative_rmse=relative_rmse)
-
-
 def assert_same_as_untraced(untraced: torch.Tensor, traced: torch.Tensor, label: str = "") -> None:
     """A replay runs the same programs on the same inputs as the untraced run, so it must match it
     exactly."""
     assert torch.equal(
         untraced, traced
     ), f"{label}: traced output differs from the untraced run ({format_quality(quality(untraced, traced))})"
-
-
-# The media module (`service/media.py`): the checkpoint's config.json as the encoder service passes it, that is the
-# vision config plus the placeholder token.
-MEDIA_PAD = 163605
-MEDIA_CONFIG = {
-    **json.loads((Path(__file__).parents[1] / "reference" / "config.json").read_text()),
-    "media_placeholder_token_id": MEDIA_PAD,
-}
-
-
-def write_synthetic_tokenizer(directory: Path) -> dict:
-    """Write a byte-only tokenizer whose named special tokens are the two slots, <|media_pad|> and
-    <|media_content|>, and return the matching service config."""
-    ranks = [f"{base64.b64encode(bytes([i])).decode('ascii')} {i}\n" for i in range(256)]
-    (directory / "tiktoken.model").write_text("".join(ranks))
-    pad = len(ranks)
-    (directory / "tokenizer_config.json").write_text(
-        json.dumps(
-            {"added_tokens_decoder": {pad: {"content": "<|media_pad|>"}, pad + 1: {"content": "<|media_content|>"}}}
-        )
-    )
-    return {**MEDIA_CONFIG, "media_placeholder_token_id": pad}
-
-
-def video_info(num_frames: int, fps: float, width: int, height: int) -> VideoInfo:
-    """What the service measures of a video and gives `KimiK3Media.plan_video`."""
-    return VideoInfo(num_frames, Fraction(fps), width, height)
-
-
-def video_segments(media, frames: np.ndarray, fps: float) -> list:
-    """A video's segments with their items, as the service makes them: `plan_video` on the video's `VideoInfo`, then
-    `prepare_video_segment` on each segment's decoded frames, here RGB `av.VideoFrame`s of `frames`
-    [N, height, width, 3]."""
-    import av
-
-    segments = media.plan_video(video_info(len(frames), fps, frames.shape[2], frames.shape[1]))
-    return [
-        (
-            segment,
-            media.prepare_video_segment(
-                [av.VideoFrame.from_ndarray(frames[i], format="rgb24") for i in segment.frame_indices], segment
-            ),
-        )
-        for segment in segments
-    ]
-
-
-def random_array(height: int, width: int, seed: int = 0) -> np.ndarray:
-    """A random uint8 RGB image, [height, width, 3], as the service hands it to the media module."""
-    return np.random.default_rng(seed).integers(0, 256, (height, width, 3), dtype=np.uint8)

@@ -3,17 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Device: `TT_Vision_Attention` (ring attention over the 4-chip ring) against the reference
-`blocks[layer].attention_qkvpacked` (`common.check_ring_layer`)."""
+`blocks[layer].attention_qkvpacked` (`ring_layer.check_ring_layer`)."""
 
 from __future__ import annotations
 
-from models.experimental.kimi_k3_moonvit_v2.tests.common import (
-    REAL,
-    RING,
-    SAMPLED_LAYERS,
-    SYNTHETIC,
-    check_ring_layer,
-)
+from models.experimental.kimi_k3_moonvit_v2.tests.common import REAL, RING, SAMPLED_LAYERS, SYNTHETIC
+from models.experimental.kimi_k3_moonvit_v2.tests.ring_layer import check_ring_layer
 from models.experimental.kimi_k3_moonvit_v2.tests.grids import (
     ATTENTION_GRIDS,
     BUCKET_IMAGES_ON_EVERY_CHIP,
@@ -26,11 +21,9 @@ from models.experimental.kimi_k3_moonvit_v2.tt.vision_attention import TT_Vision
 RELATIVE_RMSE = 0.05
 
 
-def check_vision_attention(mesh_device, sp_axis, num_links, config, reference, layer, bucket, grid, **kwargs) -> None:
+def check_vision_attention(mesh_device, config, reference, layer, bucket, grid, **kwargs) -> None:
     check_ring_layer(
         mesh_device,
-        sp_axis,
-        num_links,
         config,
         reference,
         layer,
@@ -53,10 +46,8 @@ def check_vision_attention(mesh_device, sp_axis, num_links, config, reference, l
 @SAMPLED_LAYERS
 @EACH_BUCKET
 @ATTENTION_GRIDS
-def test_vision_attention(mesh_device, sp_axis, num_links, config, reference, bucket, grid, layer):
-    check_vision_attention(
-        mesh_device, sp_axis, num_links, config, reference, layer, bucket, grid, real_rows_from_each_chip=False
-    )
+def test_vision_attention(mesh_device, config, reference, bucket, grid, layer):
+    check_vision_attention(mesh_device, config, reference, layer, bucket, grid, real_rows_from_each_chip=False)
 
 
 @RING
@@ -64,14 +55,10 @@ def test_vision_attention(mesh_device, sp_axis, num_links, config, reference, bu
 @REAL
 @SAMPLED_LAYERS
 @BUCKET_IMAGES_ON_EVERY_CHIP
-def test_vision_attention_real_rows_from_each_chip(
-    mesh_device, sp_axis, num_links, config, reference, bucket, size, layer
-):
+def test_vision_attention_real_rows_from_each_chip(mesh_device, config, reference, bucket, size, layer):
     """The ring in each bucket, on an image with real rows on every chip."""
     check_vision_attention(
         mesh_device,
-        sp_axis,
-        num_links,
         config,
         reference,
         layer,
